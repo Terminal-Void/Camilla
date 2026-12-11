@@ -1,0 +1,25 @@
+[project]
+name = "camilla"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Terminal_Void", email = "xingzhili2007@163.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "dearpygui>=2.3.1",
+    "mediapipe>=1.3.0",
+    "numpy>=2.5.5",
+    "opencv-contrib-python>=5.1.0.95",
+    "pytest>=9.2.0",
+    "scipy>=1.18.1",
+    "torch>=2.15.0",
+]
+
+[project.scripts]
+camilla = "camilla:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
