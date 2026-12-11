@@ -1,4 +1,4 @@
-"""Clean CSV data exporter with collision-safe exclusive file creation."""
+"""Clean CSV data exporter with collision-safe paired filenames."""
 
 from __future__ import annotations
 
@@ -24,8 +24,18 @@ class CSVSessionExporter:
             tag = base_stamp if suffix == 0 else f"{base_stamp}_{suffix:02d}"
             wave_path = self.output_dir / f"waveforms_{tag}.csv"
             grid_path = self.output_dir / f"spatial_grid_{tag}.csv"
-            if not wave_path.exists() and not grid_path.exists():
+            try:
+                with wave_path.open("x", encoding="utf-8"):
+                    pass
+                try:
+                    with grid_path.open("x", encoding="utf-8"):
+                        pass
+                except FileExistsError:
+                    wave_path.unlink(missing_ok=True)
+                    continue
                 return wave_path, grid_path
+            except FileExistsError:
+                continue
         raise FileExistsError("Unable to allocate unique CSV export filename")
 
     def export(self, snapshot: AnalyticsSnapshot) -> tuple[Path, Path]:
@@ -38,7 +48,7 @@ class CSVSessionExporter:
             cid = ch_tel.channel.channel_id
             headers.extend([f"{cid}_bvp", f"{cid}_respiratory", f"{cid}_mayer"])
 
-        with wave_path.open("x", newline="", encoding="utf-8") as f:
+        with wave_path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(headers)
             for i in range(n_samples):
@@ -53,7 +63,7 @@ class CSVSessionExporter:
                     row_vals.extend([f"{bvp_v:.5f}", f"{rsp_v:.5f}", f"{may_v:.5f}"])
                 writer.writerow(row_vals)
 
-        with grid_path.open("x", newline="", encoding="utf-8") as f:
+        with grid_path.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(
                 [

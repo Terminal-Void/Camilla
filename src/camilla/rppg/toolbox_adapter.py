@@ -122,7 +122,7 @@ class ToolboxNeuralEngine:
     """Thread-safe single-flight wrapper around rPPG-Toolbox pretrained TS-CAN."""
 
     MIN_WAVE_FRAMES = 60     # 2.0 s minimum for waveform/attention preview
-    MIN_BPM_FRAMES = 180     # 6.0 s minimum for trustworthy BPM frequency resolution
+    MIN_BPM_FRAMES = 300     # 10.0 s minimum for a coarse HR-band estimate
 
     def __init__(self, asset_manager: ModelAssetManager) -> None:
         self._assets = asset_manager
@@ -130,6 +130,7 @@ class ToolboxNeuralEngine:
         self._lock = threading.Lock()
         self._enabled = False
         self._is_loading = False
+        self._result_generation = 0
         self._model: Optional[TSCAN] = None
         self._state = ToolboxState(device_name=self._device.type.upper())
 
@@ -147,6 +148,7 @@ class ToolboxNeuralEngine:
     def clear_result(self) -> None:
         """Clear stale waveform and attention grid on grid/source reset while keeping weights."""
         with self._lock:
+            self._result_generation += 1
             ready = self._model is not None
             if not self._enabled:
                 status = "未启用"
@@ -166,6 +168,8 @@ class ToolboxNeuralEngine:
     def set_enabled(self, enabled: bool, async_load: bool = True) -> None:
         spawn_loader = False
         with self._lock:
+            if self._enabled != enabled:
+                self._result_generation += 1
             self._enabled = enabled
             if not enabled:
                 self._state = ToolboxState(
@@ -250,6 +254,7 @@ class ToolboxNeuralEngine:
             enabled = self._enabled
             model = self._model
             cur = self._state
+            generation = self._result_generation
 
         if not enabled or model is None:
             return cur
@@ -287,10 +292,10 @@ class ToolboxNeuralEngine:
         if b_std > 1e-6:
             bvp_clean /= b_std
 
-        # Require >= 6 s (180 frames) before reporting BPM so resolution is meaningful
+        # Use the full available clip, up to the standard 10 s cardiac analysis window.
         bpm = 0.0
         if usable >= self.MIN_BPM_FRAMES:
-            nperseg = min(len(bvp_clean), int(8.0 * fs))
+            nperseg = min(len(bvp_clean), int(BANDS.cardiac_window_sec * fs))
             nfft = max(2048, nperseg * 4)
             freqs, psd = sp_signal.welch(bvp_clean, fs=fs, nperseg=nperseg, nfft=nfft)
             f_lo, f_hi = BANDS.hr_search_hz
@@ -320,6 +325,6 @@ class ToolboxNeuralEngine:
             attention_grid=att_norm.astype(np.float32),
         )
         with self._lock:
-            if self._enabled:
+            if self._enabled and generation == self._result_generation:
                 self._state = updated
             return self._state

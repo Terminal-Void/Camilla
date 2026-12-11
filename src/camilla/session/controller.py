@@ -278,8 +278,9 @@ class WorkbenchController:
 
     def _create_source(self, mode: SourceMode, camera_index: int) -> tuple[FrameSource, SourceMode, str]:
         if mode == SourceMode.WEBCAM:
-            # Capture native HD (1280x720 -> center-cropped 960x720 4:3) for 2.25x more
-            # photons per grid cell; falls back seamlessly on 640x480 webcams.
+            # Request 1280x720 and center-crop to 960x720 (4:3). When the camera
+            # negotiates this mode, each grid cell receives up to 2.25x more pixel samples
+            # than at 640x480. Pixel count alone does not establish an optical SNR gain.
             cam = WebcamFrameSource(
                 camera_index=camera_index,
                 width=1280,
@@ -665,7 +666,7 @@ class WorkbenchController:
                 gx = int(round(bx + c * cell_w))
                 cv2.line(canvas, (gx, by), (gx, by + bh), grid_color, 1, cv2.LINE_AA)
 
-            box_color = (110, 230, 175) if (snap and snap.is_living_skin) else (120, 195, 240)
+            box_color = (110, 230, 175) if (snap and snap.has_coherent_signal) else (120, 195, 240)
             cv2.rectangle(canvas, (bx, by), (bx + bw, by + bh), box_color, 2, cv2.LINE_AA)
 
             # Highlight user-selected MonitoringChannels with crisp colored borders & ID tags

@@ -59,7 +59,7 @@ def test_target_recognition_distinguishes_skin_from_empty_background() -> None:
     phantom.close()
 
 
-def test_pos_chrom_hr_phase_lag_and_liveness_accuracy() -> None:
+def test_pos_chrom_hr_phase_lag_and_coherent_signal_accuracy() -> None:
     target_bpm = 75.0
     target_rpm = 15.0
     phantom = PhysiologicalPhantomSource(
@@ -77,11 +77,11 @@ def test_pos_chrom_hr_phase_lag_and_liveness_accuracy() -> None:
         HandSkinTargetDetector(assets, seg),
     )
     sampler = SpatialGridSampler(rows=8, cols=8)
-    buf = TemporalGridBuffer(max_seconds=16.0, target_fs=30.0)
+    buf = TemporalGridBuffer(max_seconds=25.0, target_fs=30.0)
     analyzer = SpatialPhysiologyAnalyzer(fs=30.0)
 
-    # Feed 14 seconds (420 frames @ 30 Hz): enough for HR (>=8 s) and respiration (>=12 s)
-    for _ in range(420):
+    # Feed 25 seconds (750 frames @ 30 Hz) for HR and low-frequency estimates.
+    for _ in range(750):
         ts, frame = phantom.read()  # type: ignore[misc]
         det = recognizer.detect(frame, grid_shape=(8, 8))
         buf.push(sampler.sample(ts, frame, det))
@@ -106,7 +106,7 @@ def test_pos_chrom_hr_phase_lag_and_liveness_accuracy() -> None:
             extractor=extractor,
             selected_channels=channels,
         )
-        assert snap.is_living_skin is True
+        assert snap.has_coherent_signal is True
         assert abs(snap.global_bpm - target_bpm) <= 2.5
         assert abs(snap.respiration_rpm - target_rpm) <= 3.0
         assert snap.global_plv > 0.75

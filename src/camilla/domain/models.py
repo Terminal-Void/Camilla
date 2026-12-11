@@ -36,16 +36,17 @@ class PhysiologicalBands:
 
     # Window durations:
     # - Cardiac HR/SNR/PLV slice trailing 10 s (sharp HR resolution without 25 s HRV smearing)
-    # - Full 25 s buffer serves respiratory (>= 12 s) and exploratory low-freq trend (>= 20 s)
+    # - Full 25 s buffer serves respiratory and exploratory low-frequency trends
     cardiac_window_sec: float = 10.0
     min_hr_sec: float = 8.0
-    min_resp_sec: float = 12.0
+    min_resp_sec: float = 20.0
     min_mayer_sec: float = 20.0
     buffer_max_sec: float = 25.0
 
     # Heuristic signal-quality thresholds
     min_effective_fps: float = 12.0
-    max_frame_gap_sec: float = 0.35
+    max_frame_gap_sec: float = 0.25
+    min_resp_band_std: float = 1.0
     max_motion_level: float = 0.045
     min_ac_dc_permille: float = 0.25
     max_ac_dc_permille: float = 80.0
@@ -80,11 +81,11 @@ class TargetKind(str, Enum):
 
 
 class TissueState(IntEnum):
-    """Per-cell optical + hemodynamic liveness classification."""
+    """Per-cell skin coverage and coherent cardiac-band signal classification."""
 
     NON_SKIN = 0       # Background, hair, clothing, glare
     LOW_SIGNAL = 1     # Skin color present, weak or noisy pulsatility
-    PERFUSED = 2       # Living perfused skin with coherent cardiac pulse
+    COHERENT_SIGNAL = 2  # Coherent signal in the cardiac frequency band
 
 
 class ExtractorKind(str, Enum):
@@ -175,8 +176,8 @@ class BandSignals:
     """Three-band physiological rhythm decomposition."""
 
     timestamps: np.ndarray
-    cardiac: np.ndarray      # 0.70 - 5.20 Hz (Heart pulsation + 2nd harmonic)
-    respiratory: np.ndarray  # 0.15 - 0.45 Hz (Respiratory modulation, valid >= 12s)
+    cardiac: np.ndarray      # 0.70 - 3.20 Hz (Displayed cardiac waveform)
+    respiratory: np.ndarray  # 0.15 - 0.45 Hz (Respiratory modulation, valid >= 20s)
     mayer: np.ndarray        # 0.05 - 0.15 Hz (Exploratory low-freq trend, valid >= 20s)
     resp_valid: bool = False
     mayer_valid: bool = False
@@ -237,8 +238,8 @@ class AnalyticsSnapshot:
     fps: float
     target_kind: TargetKind
     target_label: str
-    liveness_status: str
-    is_living_skin: bool
+    signal_status: str
+    has_coherent_signal: bool
 
     # Global vital signs
     global_bpm: float

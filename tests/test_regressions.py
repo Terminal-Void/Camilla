@@ -95,8 +95,8 @@ def test_short_window_does_not_report_unreliable_heart_rate() -> None:
         t, rgb, np.ones((6, 6), dtype=np.float32), TargetKind.FACE, "face", fs, POSExtractor(), []
     )
     assert snap.global_bpm == 0.0
-    assert snap.is_living_skin is False
-    assert "预热" in snap.liveness_status
+    assert snap.has_coherent_signal is False
+    assert "预热" in snap.signal_status
 
 
 def test_non_realtime_timestamps_do_not_trigger_false_staleness() -> None:
@@ -157,8 +157,19 @@ def test_custom_roi_out_of_bounds_never_crashes() -> None:
     assert res.kind == TargetKind.NONE
 
 
-def test_consecutive_csv_exports_never_overwrite(tmp_path) -> None:
+def test_concurrent_csv_exports_never_overwrite(tmp_path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime as RealDateTime
+
+    import camilla.session.exporter as exporter_module
     from camilla.session import CSVSessionExporter
+
+    class FixedDateTime:
+        @staticmethod
+        def now():
+            return RealDateTime(2025, 1, 1)
+
+    monkeypatch.setattr(exporter_module, "datetime", FixedDateTime)
 
     fs = 30.0
     t = np.arange(300) / fs
@@ -168,10 +179,11 @@ def test_consecutive_csv_exports_never_overwrite(tmp_path) -> None:
         t, rgb, np.ones((4, 4), dtype=np.float32), TargetKind.FACE, "face", fs, POSExtractor(), []
     )
     exporter = CSVSessionExporter(output_dir=tmp_path)
-    w1, g1 = exporter.export(snap)
-    w2, g2 = exporter.export(snap)
-    assert len({w1, g1, w2, g2}) == 4
-    assert all(p.is_file() for p in (w1, g1, w2, g2))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pairs = list(pool.map(lambda _: exporter.export(snap), range(4)))
+    paths = [path for pair in pairs for path in pair]
+    assert len(set(paths)) == 8
+    assert all(path.is_file() for path in paths)
 
 
 def test_quality_gates_reject_subnoise_motion_low_fps_and_enforce_mayer_window() -> None:
@@ -185,7 +197,7 @@ def test_quality_gates_reject_subnoise_motion_low_fps_and_enforce_mayer_window()
     snap_tiny = SpatialPhysiologyAnalyzer(fs).analyze(
         t, rgb_tiny, cov, TargetKind.FACE, "face", fs, POSExtractor(), []
     )
-    assert snap_tiny.is_living_skin is False
+    assert snap_tiny.has_coherent_signal is False
 
     # 2. Normal amplitude (1.2 gray levels ~ 12 ‰) fails under low FPS, motion, or frame drops,
     #    and must WITHHOLD global & channel heart rate readouts when quality fails.
@@ -193,22 +205,25 @@ def test_quality_gates_reject_subnoise_motion_low_fps_and_enforce_mayer_window()
     rgb_ok[..., 1] -= (1.2 * np.sin(2 * np.pi * 1.2 * t))[:, None, None]
     ch = [MonitoringChannel("CH-1", "", CHANNEL_PALETTE_RGBA[0], frozenset({GridCell(0, 0)}))]
 
-    snap_low_fps = SpatialPhysiologyAnalyzer(fs).analyze(
+    low_fps_analyzer = SpatialPhysiologyAnalyzer(fs)
+    snap_low_fps = low_fps_analyzer.analyze(
         t, rgb_ok, cov, TargetKind.FACE, "face", 8.0, POSExtractor(), ch
     )
-    assert snap_low_fps.is_living_skin is False
+    assert snap_low_fps.has_coherent_signal is False
     assert snap_low_fps.global_bpm == 0.0 and snap_low_fps.channels[0].bpm == 0.0
+    assert low_fps_analyzer._smoothed_bpm is None
+    assert len(low_fps_analyzer._bpm_history) == 0
 
     snap_motion = SpatialPhysiologyAnalyzer(fs).analyze(
         t, rgb_ok, cov, TargetKind.FACE, "face", 30.0, POSExtractor(), ch, mean_motion_level=0.08
     )
-    assert snap_motion.is_living_skin is False
+    assert snap_motion.has_coherent_signal is False
     assert snap_motion.global_bpm == 0.0 and snap_motion.channels[0].bpm == 0.0
 
     snap_drop = SpatialPhysiologyAnalyzer(fs).analyze(
         t, rgb_ok, cov, TargetKind.FACE, "face", 30.0, POSExtractor(), ch, max_frame_gap_sec=0.40
     )
-    assert snap_drop.is_living_skin is False
+    assert snap_drop.has_coherent_signal is False
     assert snap_drop.global_bpm == 0.0 and snap_drop.channels[0].bpm == 0.0
 
     assert snap_tiny.global_bpm == 0.0
@@ -247,16 +262,16 @@ def test_tscan_window_gate_and_immutable_state() -> None:
     assert before_ref.enabled is False
     assert eng.state.enabled is True and eng.state.is_ready is True
 
-    # 3 s clip (90 frames < 180) must withhold BPM ("预热中")
+    # 6 s clip (180 frames < 300) must withhold BPM ("预热中")
     crops_short = np.random.default_rng(1).integers(90, 175, size=(90, 72, 72, 3), dtype=np.uint8)
     st_short = eng.infer(np.arange(90, dtype=np.float32) / 30.0, crops_short, (8, 8), fs=30.0)
     assert st_short.bpm == 0.0
     assert "预热" in st_short.status_text
 
-    # 6 s clip (180 frames) reports BPM; non-face domain includes domain note
-    crops_long = np.random.default_rng(2).integers(90, 175, size=(180, 72, 72, 3), dtype=np.uint8)
+    # 10 s clip reports a model estimate; non-face domain includes a domain note
+    crops_long = np.random.default_rng(2).integers(90, 175, size=(300, 72, 72, 3), dtype=np.uint8)
     st_long = eng.infer(
-        np.arange(180, dtype=np.float32) / 30.0,
+        np.arange(300, dtype=np.float32) / 30.0,
         crops_long,
         (8, 8),
         fs=30.0,
@@ -379,9 +394,11 @@ def test_single_cell_loo_plv_does_not_self_reference() -> None:
     snap = SpatialPhysiologyAnalyzer(fs).analyze(
         t, rgb, cov, TargetKind.FACE, "face", fs, POSExtractor(), ch
     )
-    assert snap.is_living_skin is False
+    assert snap.has_coherent_signal is False
     assert snap.global_plv == 0.0
+    assert snap.global_bpm == 0.0
     assert snap.channels[0].plv == 0.0
+    assert snap.channels[0].bpm == 0.0
 
 
 def test_ac_dc_consistent_across_coverage_and_toolbox_truly_immutable() -> None:
@@ -411,7 +428,7 @@ def test_ac_dc_consistent_across_coverage_and_toolbox_truly_immutable() -> None:
 
 
 def test_realtime_streamer_respects_resp_and_lowfreq_warmup_windows() -> None:
-    """Realtime streamer must withhold respiratory (<12s) and low-freq (<20s) curves during warm-up."""
+    """Realtime streamer withholds respiratory and low-frequency curves during warm-up."""
     from camilla.domain import ExtractorKind
     from camilla.session import CausalWaveformStreamer
 
@@ -431,8 +448,8 @@ def test_realtime_streamer_respects_resp_and_lowfreq_warmup_windows() -> None:
 
     push_range(120, 400)  # 13.3 s
     b13 = streamer.get_scrolling_traces(ch, 0, now_ts=400 / 30.0)
-    assert b13 is not None and b13.resp_ready is True and b13.mayer_ready is False
-    assert b13.focus_bands is not None and len(b13.focus_bands[2]) > 0 and len(b13.focus_bands[3]) == 0
+    assert b13 is not None and b13.resp_ready is False and b13.mayer_ready is False
+    assert b13.focus_bands is not None and len(b13.focus_bands[2]) == 0 and len(b13.focus_bands[3]) == 0
 
     push_range(400, 640)  # 21.3 s
     b21 = streamer.get_scrolling_traces(ch, 0, now_ts=640 / 30.0)
@@ -441,8 +458,7 @@ def test_realtime_streamer_respects_resp_and_lowfreq_warmup_windows() -> None:
 
 
 def test_dim_evening_weak_pulse_locks_while_pure_noise_is_rejected() -> None:
-    """Coherent whole-face pooling + narrowband LOO-PLV must lock weak dim-light pulses
-    while strictly rejecting pure uncorrelated sensor noise."""
+    """Coherent pooling must retain a weak periodic signal and reject uncorrelated noise."""
     rng = np.random.default_rng(11)
     fs = 30.0
     t = np.arange(360) / fs  # 12 s
@@ -459,7 +475,7 @@ def test_dim_evening_weak_pulse_locks_while_pure_noise_is_rejected() -> None:
     snap_dim = SpatialPhysiologyAnalyzer(fs).analyze(
         t, rgb_dim, cov, TargetKind.FACE, "face", fs, POSExtractor(), []
     )
-    assert snap_dim.is_living_skin is True
+    assert snap_dim.has_coherent_signal is True
     assert snap_dim.global_snr_db > 5.0
     assert snap_dim.global_plv > 0.70
     assert abs(snap_dim.global_bpm - 72.0) < 2.0
@@ -473,7 +489,128 @@ def test_dim_evening_weak_pulse_locks_while_pure_noise_is_rejected() -> None:
     snap_noise = SpatialPhysiologyAnalyzer(fs).analyze(
         t, rgb_noise, cov, TargetKind.FACE, "face", fs, POSExtractor(), []
     )
-    assert snap_noise.is_living_skin is False
+    assert snap_noise.has_coherent_signal is False
     assert snap_noise.global_bpm == 0.0
     assert snap_noise.global_snr_db < -1.0
     assert snap_noise.global_plv < 0.48
+
+
+def test_periodic_common_color_change_is_reported_as_signal_not_liveness() -> None:
+    """A coherent RGB modulation can come from illumination, so status describes the signal."""
+    fs = 30.0
+    t = np.arange(360) / fs
+    rgb = np.full((len(t), 8, 8, 3), [155.0, 115.0, 60.0], dtype=np.float32)
+    rgb[..., 1] -= (0.1 * np.sin(2.0 * np.pi * 1.2 * t))[:, None, None]
+
+    snap = SpatialPhysiologyAnalyzer(fs).analyze(
+        t,
+        rgb,
+        np.ones((8, 8), dtype=np.float32),
+        TargetKind.FACE,
+        "face",
+        fs,
+        POSExtractor(),
+        [],
+    )
+
+    assert snap.has_coherent_signal is True
+    assert "心搏频段信号" in snap.signal_status
+    assert abs(snap.global_bpm - 72.0) < 2.0
+
+
+def test_heart_rate_only_signal_does_not_produce_respiration_readout() -> None:
+    """Heart-band modulation and filter leakage alone must not produce an RPM estimate."""
+    fs = 30.0
+    t = np.arange(750) / fs
+    rgb = np.full((len(t), 4, 4, 3), [155.0, 115.0, 60.0], dtype=np.float32)
+    rgb[..., 1] -= (1.2 * np.sin(2.0 * np.pi * 1.2 * t))[:, None, None]
+
+    snap = SpatialPhysiologyAnalyzer(fs).analyze(
+        t,
+        rgb,
+        np.ones((4, 4), dtype=np.float32),
+        TargetKind.FACE,
+        "face",
+        fs,
+        POSExtractor(),
+        [],
+    )
+
+    assert snap.has_coherent_signal is True
+    assert snap.global_bpm > 0.0
+    assert snap.respiration_rpm == 0.0
+
+
+def test_recent_frame_rate_gate_uses_cardiac_window() -> None:
+    """An earlier high-rate segment must not hide an 8 FPS current analysis window."""
+    fs = 30.0
+    buf = TemporalGridBuffer(max_seconds=25.0, target_fs=fs)
+    for i in range(451):
+        ts = i / 30.0
+        value = 115.0 - 1.2 * np.sin(2.0 * np.pi * 1.2 * ts)
+        buf.push(_sample(ts, TargetKind.FACE, value))
+
+    slow_start = 451 / 30.0
+    for i in range(81):
+        ts = slow_start + i / 8.0
+        value = 115.0 - 1.2 * np.sin(2.0 * np.pi * 1.2 * ts)
+        buf.push(_sample(ts, TargetKind.FACE, value))
+
+    win = buf.get_resampled()
+    assert win is not None
+    assert 7.8 <= win.effective_fps <= 8.2
+    assert abs(win.max_frame_gap_sec - 0.125) < 1e-6
+
+    snap = SpatialPhysiologyAnalyzer(fs).analyze(
+        win.timestamps,
+        win.rgb_grid,
+        win.skin_coverage,
+        win.target_kind,
+        win.target_label,
+        win.effective_fps,
+        POSExtractor(),
+        [],
+        mean_motion_level=win.mean_motion_level,
+        max_frame_gap_sec=win.max_frame_gap_sec,
+    )
+    assert snap.global_bpm == 0.0
+    assert snap.has_coherent_signal is False
+
+
+def test_toolbox_clear_invalidates_inflight_inference() -> None:
+    """A result from a pre-reset grid must not repopulate the cleared toolbox state."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import torch
+
+    from camilla.assets_manager import ModelAssetManager
+    from camilla.domain import ToolboxState
+    from camilla.rppg import ToolboxNeuralEngine
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowModel:
+        def forward_with_attention(self, x):
+            entered.set()
+            if not release.wait(timeout=2.0):
+                raise TimeoutError("test inference was not released")
+            return torch.zeros((len(x), 1), device=x.device), torch.ones((36, 36), device=x.device)
+
+    engine = ToolboxNeuralEngine(ModelAssetManager())
+    engine._enabled = True
+    engine._model = SlowModel()
+    engine._state = ToolboxState(enabled=True, is_ready=True, status_text="ready")
+    timestamps = np.arange(60, dtype=np.float32) / 30.0
+    crops = np.full((60, 72, 72, 3), 128, dtype=np.uint8)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(engine.infer, timestamps, crops, (8, 8), 30.0)
+        assert entered.wait(timeout=2.0)
+        engine.clear_result()
+        release.set()
+        future.result(timeout=2.0)
+
+    assert len(engine.state.bvp_wave) == 0
+    assert engine.state.attention_grid is None

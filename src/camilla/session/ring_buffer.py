@@ -113,13 +113,15 @@ class TemporalGridBuffer:
         if span < 0.25:
             return None
 
-        eff_fps = float(len(items) - 1) / span
-        # Measure max drop-frame gap over the trailing cardiac analysis window (~10 s)
-        # so one old OS hiccup 20 s ago does not permanently lock out HR.
-        recent_mask = t_raw >= (t_raw[-1] - BANDS.cardiac_window_sec)
-        t_recent = t_raw[recent_mask]
+        # Match acquisition quality to the trailing window used for cardiac analysis.
+        recent_cutoff = t_raw[-1] - BANDS.cardiac_window_sec
+        recent_start = max(0, int(np.searchsorted(t_raw, recent_cutoff, side="left")) - 1)
+        t_recent = t_raw[recent_start:]
+        recent_span = float(t_recent[-1] - t_recent[0]) if len(t_recent) >= 2 else 0.0
+        eff_fps = float(len(t_recent) - 1) / recent_span if recent_span > 0.0 else 0.0
         max_gap = float(np.max(np.diff(t_recent))) if len(t_recent) >= 2 else 0.0
-        mean_motion = float(np.mean([s.motion_level for s in items[-30:]]))
+        recent_motion = [s.motion_level for s in items if s.timestamp >= t_raw[-1] - 1.0]
+        mean_motion = float(np.mean(recent_motion)) if recent_motion else 0.0
 
         n_uniform = int(np.floor(span * self.target_fs)) + 1
         if n_uniform < 6:

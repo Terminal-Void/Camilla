@@ -445,10 +445,17 @@ class CamillaDesktopApp:
                         show=False,
                     )
                 dpg.set_axis_limits("band_y_axis", -6.6, 6.6)
+            else:
+                for tag in ("series_band_cardiac", "series_band_resp", "series_band_mayer"):
+                    dpg.set_value(tag, [[], []])
+                    dpg.configure_item(tag, show=False)
         else:
             for idx in range(self.MAX_CHANNELS):
                 dpg.configure_item(f"series_ch_{idx}", show=False)
             dpg.configure_item("series_global_ref", show=False)
+            for tag in ("series_band_cardiac", "series_band_resp", "series_band_mayer"):
+                dpg.set_value(tag, [[], []])
+                dpg.configure_item(tag, show=False)
 
         # 3. 10 Hz Quantitative Analytics Snapshot (Header, Table, PSD, TS-CAN)
         self._sync_source_widgets()
@@ -470,14 +477,15 @@ class CamillaDesktopApp:
             dpg.set_value("txt_bpm", "心率: --.- BPM")
             dpg.set_value("txt_rpm", "呼吸: --.- RPM")
             dpg.set_value("txt_plv", "空间同步 PLV: --")
+            dpg.set_value("txt_tscan_status", "")
             for idx in range(self.MAX_CHANNELS):
                 dpg.configure_item(f"ch_row_{idx}", show=False)
                 dpg.configure_item(f"series_psd_{idx}", show=False)
             dpg.configure_item("series_tscan", show=False)
             return
 
-        target_color = (115, 235, 175) if snap.is_living_skin else (225, 195, 115)
-        dpg.set_value("txt_target", f"{snap.target_label} | {snap.liveness_status}")
+        target_color = (115, 235, 175) if snap.has_coherent_signal else (225, 195, 115)
+        dpg.set_value("txt_target", f"{snap.target_label} | {snap.signal_status}")
         dpg.configure_item("txt_target", color=target_color)
 
         dpg.set_value("txt_bpm", f"心率: {snap.global_bpm:5.1f} BPM" if snap.global_bpm > 0 else "心率: --.- BPM")

@@ -183,8 +183,8 @@ class SpatialPhysiologyAnalyzer:
     def _estimate_coherent_global_hr(self, global_harmonic_bvp: np.ndarray) -> tuple[float, float]:
         """Estimate global HR & in-band SNR from spatially-averaged whole-skin RGB.
 
-        Coherent spatial averaging BEFORE POS/FFT cancels uncorrelated pixel noise
-        by sqrt(N_cells) (+12 to +18 dB SNR gain vs incoherent per-cell PSD stacking).
+        Coherent spatial averaging before POS/FFT reduces uncorrelated cell noise.
+        Correlated illumination and motion remain in the pooled signal.
         """
         t_len = len(global_harmonic_bvp)
         if t_len < 45 or float(np.std(global_harmonic_bvp)) < 1e-7:
@@ -197,22 +197,21 @@ class SpatialPhysiologyAnalyzer:
 
         prior = (self._smoothed_bpm / 60.0) if self._smoothed_bpm else None
         f0_hz, snr_db = _fundamental_from_psd(freqs, psd, prior_f0_hz=prior)
-        raw_bpm = f0_hz * 60.0
+        return f0_hz * 60.0, snr_db
 
-        if raw_bpm > 0.0 and snr_db >= -2.5:
-            self._bpm_history.append(raw_bpm)
-            med_bpm = float(np.median(self._bpm_history))
-            if self._smoothed_bpm is None:
-                self._smoothed_bpm = med_bpm
-            else:
-                delta = np.clip(med_bpm - self._smoothed_bpm, -6.0, 6.0)
-                self._smoothed_bpm = float(self._smoothed_bpm + 0.45 * delta)
-            return self._smoothed_bpm, snr_db
-
-        return raw_bpm, snr_db
+    def _smooth_valid_bpm(self, bpm: float) -> float:
+        """Update the displayed rate only after the current window passes quality gates."""
+        self._bpm_history.append(bpm)
+        median_bpm = float(np.median(self._bpm_history))
+        if self._smoothed_bpm is None:
+            self._smoothed_bpm = median_bpm
+        else:
+            delta = np.clip(median_bpm - self._smoothed_bpm, -6.0, 6.0)
+            self._smoothed_bpm = float(self._smoothed_bpm + 0.45 * delta)
+        return self._smoothed_bpm
 
     def _estimate_respiration_rpm(self, resp_sig: np.ndarray) -> float:
-        if len(resp_sig) < 90 or float(np.std(resp_sig)) < 1e-7:
+        if len(resp_sig) < 90 or float(np.std(resp_sig)) < BANDS.min_resp_band_std:
             return 0.0
         nfft = max(2048, len(resp_sig) * 4)
         freqs, psd = sp_signal.welch(resp_sig, fs=self.fs, nperseg=len(resp_sig), nfft=nfft)
@@ -277,8 +276,8 @@ class SpatialPhysiologyAnalyzer:
                 fps=fps,
                 target_kind=target_kind,
                 target_label=target_label,
-                liveness_status=status,
-                is_living_skin=False,
+                signal_status=status,
+                has_coherent_signal=False,
                 global_bpm=0.0,
                 respiration_rpm=0.0,
                 global_snr_db=-15.0,
@@ -304,7 +303,7 @@ class SpatialPhysiologyAnalyzer:
         ts_c = timestamps[-n_cardiac:]
         rgb_c = rgb_full_flat[-n_cardiac:]
 
-        # 1. Coherent whole-skin RGB pooling FIRST -> +12-18 dB SNR before POS/FFT!
+        # 1. Pool valid skin RGB before POS/FFT to reduce uncorrelated pixel noise.
         if np.any(skin_mask):
             init_w = (cov_flat * skin_mask.astype(np.float32)).astype(np.float32)
             init_w /= max(float(np.sum(init_w)), 1e-6)
@@ -315,8 +314,8 @@ class SpatialPhysiologyAnalyzer:
         global_raw_c = extractor.extract(global_rgb_c, fs=self.fs)[:, 0]
         global_harm_c = self.filters.filter_harmonic_matrix(global_raw_c[:, None])[:, 0]
 
-        global_bpm, global_snr_db = self._estimate_coherent_global_hr(global_harm_c)
-        f_hr_hz = global_bpm / 60.0
+        candidate_bpm, global_snr_db = self._estimate_coherent_global_hr(global_harm_c)
+        f_hr_hz = candidate_bpm / 60.0
 
         # 2. Per-cell extraction on trailing 10 s cardiac slice
         raw_bvp_all = extractor.extract(rgb_c, fs=self.fs)
@@ -331,7 +330,7 @@ class SpatialPhysiologyAnalyzer:
         else:
             weights = init_w
 
-        # Full-window global trace for respiratory (>=12s) and low-freq trend (>=20s)
+        # Full-window global trace for respiratory and low-frequency trends.
         global_rgb_full = np.tensordot(rgb_full_flat, weights, axes=([1], [0]))[:, None, :]
         global_raw_full = extractor.extract(global_rgb_full, fs=self.fs)[:, 0]
         global_slow_full = self._full_window_chrominance(global_rgb_full[:, 0, :])
@@ -382,7 +381,7 @@ class SpatialPhysiologyAnalyzer:
         # uncorrelated noise (~0.36) from real dim-light skin (~0.75-0.95).
         coherent_cells = has_indep_ref & amp_ok_cells & (snr_flat >= -3.0) & (plv_flat >= 0.50)
         tissue_flat[skin_mask & (~coherent_cells)] = int(TissueState.LOW_SIGNAL)
-        tissue_flat[coherent_cells] = int(TissueState.PERFUSED)
+        tissue_flat[coherent_cells] = int(TissueState.COHERENT_SIGNAL)
 
         global_plv = float(np.mean(plv_flat[has_indep_ref])) if np.any(has_indep_ref) else 0.0
         coherent_ratio = float(np.sum(coherent_cells)) / max(1, int(np.sum(has_indep_ref)))
@@ -395,15 +394,15 @@ class SpatialPhysiologyAnalyzer:
         quality_ok = bool(np.any(skin_mask) and fps_ok and gap_ok and motion_ok and amp_ok and snr_ok)
 
         # Whole-face coherent SNR threshold (0.0 dB) strongly rejects noise while passing dim webcams
-        is_coherent = bool(
+        has_coherent_signal = bool(
             quality_ok
             and np.any(has_indep_ref)
             and global_snr_db >= 0.0
             and coherent_ratio >= 0.18
         )
 
-        reported_global_bpm = global_bpm if quality_ok else 0.0
-        reported_resp_rpm = resp_rpm if quality_ok else 0.0
+        reported_global_bpm = self._smooth_valid_bpm(candidate_bpm) if has_coherent_signal else 0.0
+        reported_resp_rpm = resp_rpm if quality_ok and resp_rpm > 0.0 else 0.0
 
         if not np.any(skin_mask):
             coherence_status = "未检出有效观测像素"
@@ -417,14 +416,14 @@ class SpatialPhysiologyAnalyzer:
             coherence_status = f"光学调制幅度异常 ({global_ac_dc:.2f} ‰) | 暂停输出心率"
         elif not np.any(has_indep_ref):
             coherence_status = "有效网格不足 (<2格) | 无法评估留一空间同步性"
-        elif is_coherent:
+        elif has_coherent_signal:
             n_ok, n_tot = int(np.sum(coherent_cells)), int(np.sum(has_indep_ref))
             if target_kind == TargetKind.CUSTOM_ROI:
-                coherence_status = f"周期脉搏一致性锁定 ({n_ok}/{n_tot}格 / SNR {global_snr_db:+.1f} dB / 自定义ROI)"
+                coherence_status = f"心搏频段信号空间一致 ({n_ok}/{n_tot}格 / SNR {global_snr_db:+.1f} dB / 自定义ROI)"
             else:
-                coherence_status = f"脉搏一致性已锁定 ({n_ok}/{n_tot}格 | 全脸 SNR {global_snr_db:+.1f} dB)"
+                coherence_status = f"检测到空间一致的心搏频段信号 ({n_ok}/{n_tot}格 | SNR {global_snr_db:+.1f} dB)"
         else:
-            coherence_status = f"区域已检出 | 全脸 SNR {global_snr_db:+.1f} dB (脉搏微弱或光线偏暗)"
+            coherence_status = f"区域已检出 | SNR {global_snr_db:+.1f} dB (周期信号较弱或受光照影响)"
 
         # 6. Selected Multi-Partition Channel Telemetries
         channel_telemetries: list[ChannelTelemetry] = []
@@ -477,14 +476,30 @@ class SpatialPhysiologyAnalyzer:
                 ch_f0, ch_snr = _fundamental_from_psd(
                     psd_f, psd_p, f_min=0.88 * f_hr_hz, f_max=1.12 * f_hr_hz
                 )
-                ch_bpm = ch_f0 * 60.0 if (mean_cov >= 0.25 and ch_snr >= -3.5) else 0.0
+                ch_bpm = (
+                    ch_f0 * 60.0
+                    if (
+                        has_coherent_signal
+                        and ch_has_indep_ref
+                        and ch_plv >= 0.50
+                        and mean_cov >= 0.25
+                        and ch_snr >= -3.5
+                    )
+                    else 0.0
+                )
             else:
                 ch_snr = -15.0
                 ch_bpm = 0.0
 
             ch_lag_ms = (
                 float(-ch_phase_rad / (2.0 * np.pi * f_hr_hz) * 1000.0)
-                if (quality_ok and ch_has_indep_ref and f_hr_hz >= 0.5 and ch_snr >= -2.5)
+                if (
+                    has_coherent_signal
+                    and ch_has_indep_ref
+                    and ch_plv >= 0.50
+                    and f_hr_hz >= 0.5
+                    and ch_snr >= -2.5
+                )
                 else 0.0
             )
             disp_m = (psd_f >= 0.10) & (psd_f <= BANDS.cardiac_display_hz[1])
@@ -514,8 +529,8 @@ class SpatialPhysiologyAnalyzer:
             fps=fps,
             target_kind=target_kind,
             target_label=target_label,
-            liveness_status=coherence_status,
-            is_living_skin=is_coherent,
+            signal_status=coherence_status,
+            has_coherent_signal=has_coherent_signal,
             global_bpm=reported_global_bpm,
             respiration_rpm=reported_resp_rpm,
             global_snr_db=global_snr_db,
