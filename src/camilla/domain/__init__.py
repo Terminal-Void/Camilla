@@ -1,6 +1,7 @@
 """Domain layer public exports."""
 
 from camilla.domain.models import (
+    BANDS,
     CHANNEL_PALETTE_RGBA,
     AnalyticsSnapshot,
     BandSignals,
@@ -11,6 +12,7 @@ from camilla.domain.models import (
     GridFrameSample,
     HeatmapLayer,
     MonitoringChannel,
+    PhysiologicalBands,
     SourceMode,
     TargetDetection,
     TargetKind,
@@ -19,6 +21,7 @@ from camilla.domain.models import (
 )
 
 __all__ = [
+    "BANDS",
     "CHANNEL_PALETTE_RGBA",
     "AnalyticsSnapshot",
     "BandSignals",
@@ -29,6 +32,7 @@ __all__ = [
     "GridFrameSample",
     "HeatmapLayer",
     "MonitoringChannel",
+    "PhysiologicalBands",
     "SourceMode",
     "TargetDetection",
     "TargetKind",

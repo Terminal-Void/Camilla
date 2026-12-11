@@ -33,6 +33,8 @@ def discover_cameras(max_probe: int = 4) -> list[CameraDeviceInfo]:
     devices: list[CameraDeviceInfo] = []
 
     if system == "Darwin":
+        # system_profiler avoids waking Continuity Camera; note its listing order is
+        # informational and may differ from AVFoundation's runtime capture index order.
         try:
             out = subprocess.check_output(
                 ["system_profiler", "SPCameraDataType", "-json"],
@@ -42,11 +44,11 @@ def discover_cameras(max_probe: int = 4) -> list[CameraDeviceInfo]:
             items = json.loads(out).get("SPCameraDataType", [])
             for idx, item in enumerate(items):
                 raw_name = str(item.get("_name") or f"Camera {idx}").strip()
-                devices.append(CameraDeviceInfo(index=idx, name=raw_name))
+                devices.append(CameraDeviceInfo(index=idx, name=f"索引{idx} ({raw_name}*)"))
         except Exception:
             pass
         if not devices:
-            devices = [CameraDeviceInfo(index=i, name=f"摄像头设备 {i}") for i in range(2)]
+            devices = [CameraDeviceInfo(index=i, name=f"摄像头索引 {i}") for i in range(2)]
         return devices
 
     if system == "Linux":
@@ -106,16 +108,18 @@ class WebcamFrameSource(FrameSource):
     def __init__(
         self,
         camera_index: int = 0,
-        width: int = 640,
-        height: int = 480,
+        width: int = 1280,
+        height: int = 720,
         target_fps: int = 30,
         mirror: bool = True,
+        crop_aspect_4_3: bool = True,
     ) -> None:
         self.camera_index = camera_index
         self.width = width
         self.height = height
         self.target_fps = target_fps
         self.mirror = mirror
+        self.crop_aspect_4_3 = crop_aspect_4_3
         self._cap: Optional[cv2.VideoCapture] = None
 
     def open(self) -> bool:
@@ -150,6 +154,12 @@ class WebcamFrameSource(FrameSource):
         if not ok or frame is None:
             return None
         ts = time.perf_counter()
+        if self.crop_aspect_4_3:
+            fh, fw = frame.shape[:2]
+            target_w = int(round(fh * 4.0 / 3.0))
+            if fw > target_w + 8:
+                x0 = (fw - target_w) // 2
+                frame = frame[:, x0 : x0 + target_w]
         if self.mirror:
             frame = cv2.flip(frame, 1)
         return ts, frame

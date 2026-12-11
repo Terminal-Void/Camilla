@@ -54,6 +54,9 @@ class TargetDetector(ABC):
     def reset(self) -> None:
         """Reset temporal tracking state."""
 
+    def ensure_initialized(self, allow_download: bool = False) -> None:
+        """Re-initialize underlying native models after close() so restart never degrades."""
+
     def close(self) -> None:
         """Release underlying native detector resources."""
 
@@ -71,24 +74,12 @@ class FaceTargetDetector(TargetDetector):
         asset_manager: ModelAssetManager,
         segmenter: OpticalSkinSegmenter,
     ) -> None:
+        self._assets = asset_manager
         self._segmenter = segmenter
-        self._stabilizer = BBoxStabilizer(alpha_move=0.45, scale_hysteresis=0.065)
+        self._stabilizer = BBoxStabilizer(alpha_move=0.18, scale_hysteresis=0.065)
         self._smooth_pts: Optional[np.ndarray] = None
         self._landmarker: Optional[mp_vision.FaceLandmarker] = None
-
-        model_path = asset_manager.find_local("face_landmarker")
-        if model_path is not None:
-            try:
-                opts = mp_vision.FaceLandmarkerOptions(
-                    base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
-                    running_mode=mp_vision.RunningMode.IMAGE,
-                    num_faces=1,
-                    min_face_detection_confidence=0.45,
-                    min_face_presence_confidence=0.45,
-                )
-                self._landmarker = mp_vision.FaceLandmarker.create_from_options(opts)
-            except Exception:
-                self._landmarker = None
+        self.ensure_initialized()
 
         self._oval_idx = _connections_indices(mp_vision.FaceLandmarksConnections.FACE_LANDMARKS_FACE_OVAL)
         self._exclusion_groups = [
@@ -101,6 +92,23 @@ class FaceTargetDetector(TargetDetector):
 
         haar_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         self._haar = cv2.CascadeClassifier(haar_path)
+
+    def ensure_initialized(self, allow_download: bool = False) -> None:
+        if self._landmarker is not None:
+            return
+        model_path = self._assets.ensure_available("face_landmarker", allow_download=allow_download)
+        if model_path is not None:
+            try:
+                opts = mp_vision.FaceLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+                    running_mode=mp_vision.RunningMode.IMAGE,
+                    num_faces=1,
+                    min_face_detection_confidence=0.45,
+                    min_face_presence_confidence=0.45,
+                )
+                self._landmarker = mp_vision.FaceLandmarker.create_from_options(opts)
+            except Exception:
+                self._landmarker = None
 
     @property
     def motion_level(self) -> float:
@@ -134,7 +142,8 @@ class FaceTargetDetector(TargetDetector):
                     self._smooth_pts = raw_pts
                 else:
                     disp = float(np.mean(np.linalg.norm(raw_pts - self._smooth_pts, axis=1)))
-                    alpha = min(0.85, 0.38 + disp / 18.0)
+                    # Strong smoothing while sitting still (<2 px jitter), responsive on movement
+                    alpha = 0.14 if disp < 2.0 else min(0.85, 0.14 + (disp - 2.0) / 10.0)
                     self._smooth_pts = (1.0 - alpha) * self._smooth_pts + alpha * raw_pts
 
                 pts = self._smooth_pts
@@ -152,7 +161,10 @@ class FaceTargetDetector(TargetDetector):
                 bbox = self._stabilizer.update(raw_bbox, (fh, fw))
                 bx, by, bw, bh = bbox
                 sub_center = self._stabilizer.subpixel_center
-                origin = np.array([bx, by], dtype=np.float32)
+                if sub_center is not None:
+                    origin = np.array([sub_center[0] - 0.5 * bw, sub_center[1] - 0.5 * bh], dtype=np.float32)
+                else:
+                    origin = np.array([bx, by], dtype=np.float32)
 
                 # Shrink oval 4% inward toward face centroid to stay clear of hairline/background edges
                 oval_local = oval_pts - origin
@@ -204,7 +216,7 @@ class FaceTargetDetector(TargetDetector):
             roi_mask = ell & (roi_gray >= 22) & (roi_gray <= 246)
             return TargetDetection(
                 kind=TargetKind.FACE,
-                label="人脸区域 (级联检测锁定)",
+                label="人脸区域 (Haar 备用检测 / 未加载 MediaPipe)",
                 confidence=0.78,
                 bbox=bbox,
                 skin_mask_roi=roi_mask,
@@ -236,9 +248,9 @@ class FaceTargetDetector(TargetDetector):
                     tags[(r, c)] = "眉间/眼周"
                 elif yr < 0.74:
                     if xc < 0.38:
-                        tags[(r, c)] = "左颊"
+                        tags[(r, c)] = "画面左颊"
                     elif xc > 0.62:
-                        tags[(r, c)] = "右颊"
+                        tags[(r, c)] = "画面右颊"
                     else:
                         tags[(r, c)] = "鼻区"
                 else:
@@ -254,13 +266,18 @@ class HandSkinTargetDetector(TargetDetector):
         asset_manager: ModelAssetManager,
         segmenter: OpticalSkinSegmenter,
     ) -> None:
+        self._assets = asset_manager
         self._segmenter = segmenter
         self._stabilizer = BBoxStabilizer(alpha_move=0.42, scale_hysteresis=0.07)
         self._smooth_pts: Optional[np.ndarray] = None
         self._smooth_mask: Optional[np.ndarray] = None
         self._hand_landmarker: Optional[mp_vision.HandLandmarker] = None
+        self.ensure_initialized()
 
-        model_path = asset_manager.find_local("hand_landmarker")
+    def ensure_initialized(self, allow_download: bool = False) -> None:
+        if self._hand_landmarker is not None:
+            return
+        model_path = self._assets.ensure_available("hand_landmarker", allow_download=allow_download)
         if model_path is not None:
             try:
                 opts = mp_vision.HandLandmarkerOptions(
@@ -321,12 +338,22 @@ class HandSkinTargetDetector(TargetDetector):
                 bbox = self._stabilizer.update(raw_bbox, (fh, fw))
                 bx, by, bw, bh = bbox
 
-                # Stable anatomical hand hull mask + anti-glare gate
+                # Combine hand convex hull with temporally smoothed skin segmentation
+                # to exclude background gaps between spread fingers without per-frame flicker
                 hull_mask = np.zeros((bh, bw), dtype=np.uint8)
                 local_pts = (pts - np.array([bx, by], dtype=np.float32)).astype(np.int32)
                 cv2.fillConvexPoly(hull_mask, cv2.convexHull(local_pts), 255)
-                roi_gray = cv2.cvtColor(frame_bgr[by : by + bh, bx : bx + bw], cv2.COLOR_BGR2GRAY)
-                skin_mask = (hull_mask > 0) & (roi_gray >= 22) & (roi_gray <= 246)
+                roi_bgr = frame_bgr[by : by + bh, bx : bx + bw]
+                roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+                opt_skin = self._segmenter.segment_bgr(roi_bgr, refine_center=False)
+                raw_hand = ((hull_mask > 0) & opt_skin).astype(np.float32)
+                if np.count_nonzero(raw_hand) < 0.15 * max(1, np.count_nonzero(hull_mask > 0)):
+                    raw_hand = ((hull_mask > 0) & (roi_gray >= 22) & (roi_gray <= 246)).astype(np.float32)
+                if self._smooth_mask is None or self._smooth_mask.shape != raw_hand.shape:
+                    self._smooth_mask = raw_hand
+                else:
+                    self._smooth_mask = 0.85 * self._smooth_mask + 0.15 * raw_hand
+                skin_mask = self._smooth_mask >= 0.5
 
                 return TargetDetection(
                     kind=TargetKind.HAND_SKIN,
@@ -382,7 +409,7 @@ class HandSkinTargetDetector(TargetDetector):
 
             return TargetDetection(
                 kind=TargetKind.HAND_SKIN,
-                label="局部皮肤微循环组织区 (稳定色度分割)",
+                label="局部皮肤区 (色度轮廓备用分割 / 未检出手部关键点)",
                 confidence=float(np.clip(0.55 + best_score * 1.5, 0.55, 0.90)),
                 bbox=bbox,
                 skin_mask_roi=self._smooth_mask >= 0.5,
@@ -458,23 +485,34 @@ class CustomROIDetector(TargetDetector):
     ) -> TargetDetection:
         fh, fw = frame_bgr.shape[:2]
         nx0, ny0, nx1, ny1 = self.norm_rect
-        x = int(round(nx0 * fw))
-        y = int(round(ny0 * fh))
-        w = max(32, int(round((nx1 - nx0) * fw)))
-        h = max(32, int(round((ny1 - ny0) * fh)))
-        roi = frame_bgr[y : y + h, x : x + w]
+        x0 = max(0, min(fw, int(round(nx0 * fw))))
+        y0 = max(0, min(fh, int(round(ny0 * fh))))
+        x1 = max(0, min(fw, int(round(nx1 * fw))))
+        y1 = max(0, min(fh, int(round(ny1 * fh))))
+        w = x1 - x0
+        h = y1 - y0
+        if w < 16 or h < 16:
+            return TargetDetection(
+                kind=TargetKind.NONE,
+                label="自定义 ROI 越界或过小",
+                confidence=0.0,
+                bbox=(0, 0, fw, fh),
+                skin_mask_roi=np.zeros((fh, fw), dtype=bool),
+            )
+
+        roi = frame_bgr[y0:y1, x0:x1]
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        # Stable brightness gate without flickering color threshold
+        # Stable exposure gate; explicitly labelled as an unverified observation ROI
         mask = (gray >= 20) & (gray <= 246)
 
         return TargetDetection(
             kind=TargetKind.CUSTOM_ROI,
-            label="手动锁定观测框 (Custom ROI)",
+            label="手动观测区域 (Custom ROI / 含非皮肤像素)",
             confidence=1.0,
-            bbox=(x, y, w, h),
+            bbox=(x0, y0, w, h),
             skin_mask_roi=mask,
-            subpixel_center=(x + 0.5 * w, y + 0.5 * h),
-            crop_72_rgb=_extract_crop_72_rgb(frame_bgr, (x, y, w, h)),
+            subpixel_center=(x0 + 0.5 * w, y0 + 0.5 * h),
+            crop_72_rgb=_extract_crop_72_rgb(frame_bgr, (x0, y0, w, h)),
         )
 
 
@@ -506,6 +544,10 @@ class AutoSubjectRecognizer(TargetDetector):
         self._active_kind = TargetKind.NONE
         self._hold_frames = 0
         self._last_valid = None
+
+    def ensure_initialized(self, allow_download: bool = False) -> None:
+        self.face_detector.ensure_initialized(allow_download=allow_download)
+        self.hand_detector.ensure_initialized(allow_download=allow_download)
 
     def close(self) -> None:
         self.face_detector.close()

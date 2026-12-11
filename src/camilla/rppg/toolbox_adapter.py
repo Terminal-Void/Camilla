@@ -2,8 +2,8 @@
 
 Wraps the official TS-CAN architecture (Liu et al., NeurIPS 2020) and
 `UBFC-rPPG_TSCAN.pth` checkpoint from `ubicomplab/rPPG-Toolbox` to provide:
-  1. Motion-robust global neural BVP waveform & BPM reference.
-  2. Internal 2D living-skin Spatial Attention Mask (`g1`).
+  1. Motion-robust global neural BVP waveform & BPM reference (face domain).
+  2. Internal 2D relative appearance attention weights (`g1`).
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 
 from camilla.assets_manager import ModelAssetManager
-from camilla.domain.models import ToolboxState
+from camilla.domain.models import BANDS, TargetKind, ToolboxState
 
 
 def _select_device() -> torch.device:
@@ -119,22 +119,52 @@ class TSCAN(nn.Module):
 
 
 class ToolboxNeuralEngine:
-    """Thread-safe wrapper around rPPG-Toolbox pretrained TS-CAN."""
+    """Thread-safe single-flight wrapper around rPPG-Toolbox pretrained TS-CAN."""
+
+    MIN_WAVE_FRAMES = 60     # 2.0 s minimum for waveform/attention preview
+    MIN_BPM_FRAMES = 180     # 6.0 s minimum for trustworthy BPM frequency resolution
 
     def __init__(self, asset_manager: ModelAssetManager) -> None:
         self._assets = asset_manager
         self._device = _select_device()
         self._lock = threading.Lock()
         self._enabled = False
+        self._is_loading = False
         self._model: Optional[TSCAN] = None
         self._state = ToolboxState(device_name=self._device.type.upper())
 
     @property
     def state(self) -> ToolboxState:
+        """Return an immutable snapshot reference (never mutated in-place)."""
         with self._lock:
             return self._state
 
+    @property
+    def is_loading(self) -> bool:
+        with self._lock:
+            return self._is_loading
+
+    def clear_result(self) -> None:
+        """Clear stale waveform and attention grid on grid/source reset while keeping weights."""
+        with self._lock:
+            ready = self._model is not None
+            if not self._enabled:
+                status = "未启用"
+            elif ready:
+                status = f"TS-CAN 已就绪 [{self._device.type.upper()}]"
+            elif self._is_loading:
+                status = "正在加载 TS-CAN 权重..."
+            else:
+                status = self._state.status_text
+            self._state = ToolboxState(
+                enabled=self._enabled,
+                is_ready=ready,
+                device_name=self._device.type.upper(),
+                status_text=status,
+            )
+
     def set_enabled(self, enabled: bool, async_load: bool = True) -> None:
+        spawn_loader = False
         with self._lock:
             self._enabled = enabled
             if not enabled:
@@ -145,11 +175,20 @@ class ToolboxNeuralEngine:
                     status_text="未启用",
                 )
                 return
+
             if self._model is not None:
-                self._state.enabled = True
-                self._state.is_ready = True
-                self._state.status_text = f"TS-CAN 已就绪 [{self._device.type.upper()}]"
+                self._state = ToolboxState(
+                    enabled=True,
+                    is_ready=True,
+                    device_name=self._device.type.upper(),
+                    status_text=f"TS-CAN 已就绪 [{self._device.type.upper()}]",
+                )
                 return
+
+            # Single-flight guard: reuse in-flight load if already downloading/loading
+            if not self._is_loading:
+                self._is_loading = True
+                spawn_loader = True
             self._state = ToolboxState(
                 enabled=True,
                 is_ready=False,
@@ -157,32 +196,47 @@ class ToolboxNeuralEngine:
                 status_text="正在加载 TS-CAN 权重...",
             )
 
-        if async_load:
-            threading.Thread(target=self._load_weights, daemon=True).start()
-        else:
-            self._load_weights()
+        if spawn_loader:
+            if async_load:
+                threading.Thread(target=self._load_weights, daemon=True, name="camilla-tscan-load").start()
+            else:
+                self._load_weights()
 
     def _load_weights(self) -> None:
-        path = self._assets.ensure_available("tscan_ubfc", allow_download=True)
-        if path is None:
-            with self._lock:
-                self._state.status_text = "TS-CAN 权重文件缺失"
-            return
+        loaded_net: Optional[TSCAN] = None
+        err_msg = ""
         try:
-            raw_sd = torch.load(str(path), map_location="cpu", weights_only=True)
-            sd = OrderedDict((k[7:] if k.startswith("module.") else k, v) for k, v in raw_sd.items())
-            net = TSCAN(frame_depth=10, img_size=72)
-            net.load_state_dict(sd, strict=True)
-            net.to(self._device)
-            net.eval()
-            with self._lock:
-                self._model = net
-                self._state.is_ready = True
-                if self._enabled:
-                    self._state.status_text = f"TS-CAN 已就绪 [{self._device.type.upper()}]"
+            path = self._assets.ensure_available("tscan_ubfc", allow_download=True)
+            if path is None:
+                err_msg = "TS-CAN 权重文件缺失"
+            else:
+                raw_sd = torch.load(str(path), map_location="cpu", weights_only=True)
+                sd = OrderedDict((k[7:] if k.startswith("module.") else k, v) for k, v in raw_sd.items())
+                net = TSCAN(frame_depth=10, img_size=72)
+                net.load_state_dict(sd, strict=True)
+                net.to(self._device)
+                net.eval()
+                loaded_net = net
         except Exception as exc:
-            with self._lock:
-                self._state.status_text = f"加载失败: {exc}"
+            err_msg = f"加载失败: {exc}"
+
+        with self._lock:
+            self._is_loading = False
+            if loaded_net is not None:
+                self._model = loaded_net
+                self._state = ToolboxState(
+                    enabled=self._enabled,
+                    is_ready=True,
+                    device_name=self._device.type.upper(),
+                    status_text=f"TS-CAN 已就绪 [{self._device.type.upper()}]" if self._enabled else "未启用",
+                )
+            else:
+                self._state = ToolboxState(
+                    enabled=self._enabled,
+                    is_ready=False,
+                    device_name=self._device.type.upper(),
+                    status_text=err_msg if self._enabled else "未启用",
+                )
 
     def infer(
         self,
@@ -190,6 +244,7 @@ class ToolboxNeuralEngine:
         crops_72_rgb: np.ndarray,
         grid_shape: tuple[int, int],
         fs: float = 30.0,
+        target_kind: TargetKind = TargetKind.FACE,
     ) -> ToolboxState:
         with self._lock:
             enabled = self._enabled
@@ -200,13 +255,12 @@ class ToolboxNeuralEngine:
             return cur
 
         usable = (len(crops_72_rgb) // 10) * 10
-        if usable < 60:
+        if usable < self.MIN_WAVE_FRAMES:
             return cur
 
         clip = crops_72_rgb[-usable:].astype(np.float32)
         ts_clip = timestamps[-usable:]
 
-        # DiffNormalized + Standardized channels matching rPPG-Toolbox BaseLoader
         diff = (clip[1:] - clip[:-1]) / (clip[1:] + clip[:-1] + 1e-7)
         d_std = float(np.std(diff))
         if d_std > 1e-7:
@@ -227,27 +281,39 @@ class ToolboxNeuralEngine:
             att_np = att_2d.detach().cpu().numpy()
 
         bvp = sp_signal.detrend(np.cumsum(diff_np))
-        sos = sp_signal.butter(3, [0.70, 3.00], btype="bandpass", fs=fs, output="sos")
+        sos = sp_signal.butter(3, list(BANDS.cardiac_filter_hz), btype="bandpass", fs=fs, output="sos")
         bvp_clean = sp_signal.sosfiltfilt(sos, bvp).astype(np.float32)
         b_std = float(np.std(bvp_clean))
         if b_std > 1e-6:
             bvp_clean /= b_std
 
-        nperseg = min(len(bvp_clean), int(6.0 * fs))
-        freqs, psd = sp_signal.welch(bvp_clean, fs=fs, nperseg=nperseg, nfft=max(512, nperseg * 2))
-        band = (freqs >= 0.70) & (freqs <= 3.00)
-        bpm = float(freqs[band][int(np.argmax(psd[band]))] * 60.0) if np.any(band) else 0.0
+        # Require >= 6 s (180 frames) before reporting BPM so resolution is meaningful
+        bpm = 0.0
+        if usable >= self.MIN_BPM_FRAMES:
+            nperseg = min(len(bvp_clean), int(8.0 * fs))
+            nfft = max(2048, nperseg * 4)
+            freqs, psd = sp_signal.welch(bvp_clean, fs=fs, nperseg=nperseg, nfft=nfft)
+            f_lo, f_hi = BANDS.hr_search_hz
+            band = (freqs >= f_lo) & (freqs <= f_hi)
+            if np.any(band):
+                bpm = float(freqs[band][int(np.argmax(psd[band]))] * 60.0)
 
         rows, cols = grid_shape
         att_grid = cv2.resize(att_np.astype(np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
         amin, amax = float(np.min(att_grid)), float(np.max(att_grid))
         att_norm = (att_grid - amin) / (amax - amin) if (amax - amin) > 1e-6 else np.full((rows, cols), 0.5, dtype=np.float32)
 
+        domain_note = "" if target_kind == TargetKind.FACE else " (非人脸仅供参考)"
+        if bpm > 0.0:
+            status = f"TS-CAN [{self._device.type.upper()}]: {bpm:.1f} BPM{domain_note}"
+        else:
+            status = f"TS-CAN 预热中 ({usable / fs:.1f}/{self.MIN_BPM_FRAMES / fs:.0f}s){domain_note}"
+
         updated = ToolboxState(
             enabled=True,
             is_ready=True,
             device_name=self._device.type.upper(),
-            status_text=f"TS-CAN [{self._device.type.upper()}]: {bpm:.1f} BPM",
+            status_text=status,
             timestamps=(ts_clip - ts_clip[-1]).astype(np.float32),
             bvp_wave=bvp_clean,
             bpm=bpm,
@@ -256,4 +322,4 @@ class ToolboxNeuralEngine:
         with self._lock:
             if self._enabled:
                 self._state = updated
-        return updated
+            return self._state

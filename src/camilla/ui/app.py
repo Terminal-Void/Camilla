@@ -8,6 +8,7 @@ import dearpygui.dearpygui as dpg
 import numpy as np
 
 from camilla.domain.models import (
+    BANDS,
     CHANNEL_PALETTE_RGBA,
     DetectorMode,
     ExtractorKind,
@@ -31,9 +32,9 @@ DETECTOR_LABELS = {
 }
 
 LAYER_LABELS = {
-    "灌注强度 (PI ‰)": HeatmapLayer.PERFUSION,
-    "相对相位差 (ms)": HeatmapLayer.PHASE_LAG,
-    "信号质量 / 注意力": HeatmapLayer.QUALITY,
+    "绿光调制 AC/DC (‰)": HeatmapLayer.PERFUSION,
+    "相对光学相位偏移 (ms)": HeatmapLayer.PHASE_LAG,
+    "信号质量 / TS-CAN 相对权重": HeatmapLayer.QUALITY,
 }
 
 EXTRACTOR_LABELS = {
@@ -204,8 +205,8 @@ class CamillaDesktopApp:
                         dpg.add_text("图层:")
                         dpg.add_combo(
                             list(LAYER_LABELS.keys()),
-                            default_value="灌注强度 (PI ‰)",
-                            width=155,
+                            default_value="绿光调制 AC/DC (‰)",
+                            width=175,
                             callback=lambda _, val: self.controller.set_heatmap_layer(LAYER_LABELS[val]),
                         )
                         dpg.add_text("透明度:")
@@ -267,9 +268,9 @@ class CamillaDesktopApp:
                     ):
                         dpg.add_table_column(label="分区通道", init_width_or_weight=1.6)
                         dpg.add_table_column(label="心率 (BPM)", init_width_or_weight=0.9)
-                        dpg.add_table_column(label="灌注强度 PI (‰)", init_width_or_weight=1.1)
-                        dpg.add_table_column(label="相对相位差 Δt", init_width_or_weight=1.1)
-                        dpg.add_table_column(label="同步度 PLV / SNR", init_width_or_weight=1.3)
+                        dpg.add_table_column(label="绿光 AC/DC (‰)", init_width_or_weight=1.1)
+                        dpg.add_table_column(label="相对光学相位偏移", init_width_or_weight=1.1)
+                        dpg.add_table_column(label="留一同步 PLV / SNR", init_width_or_weight=1.3)
 
                         for idx in range(self.MAX_CHANNELS):
                             rgba = CHANNEL_PALETTE_RGBA[idx]
@@ -312,11 +313,11 @@ class CamillaDesktopApp:
                                 dpg.add_plot_legend()
                                 dpg.add_plot_axis(dpg.mvXAxis, label="时间 (s)", tag="band_x_axis")
                                 with dpg.plot_axis(dpg.mvYAxis, label="分道归一化幅值", tag="band_y_axis"):
-                                    dpg.add_line_series([], [], label="心搏波 (0.8-2.7 Hz)", tag="series_band_cardiac")
+                                    dpg.add_line_series([], [], label="心搏波 (0.7-3.2 Hz)", tag="series_band_cardiac")
                                     dpg.bind_item_theme("series_band_cardiac", self._channel_themes[0])
-                                    dpg.add_line_series([], [], label="呼吸调制波 (0.16-0.45 Hz)", tag="series_band_resp")
+                                    dpg.add_line_series([], [], label="呼吸调制波 (预热中)", tag="series_band_resp", show=False)
                                     dpg.bind_item_theme("series_band_resp", self._resp_theme)
-                                    dpg.add_line_series([], [], label="低频血管波 (0.05-0.15 Hz)", tag="series_band_mayer")
+                                    dpg.add_line_series([], [], label="低频血管趋势 (预热中)", tag="series_band_mayer", show=False)
                                     dpg.bind_item_theme("series_band_mayer", self._mayer_theme)
 
                         with dpg.tab(label="功率谱密度 (Welch PSD)"):
@@ -425,8 +426,24 @@ class CamillaDesktopApp:
             if stream_bundle.focus_bands is not None:
                 bt, bc, br, bm = stream_bundle.focus_bands
                 dpg.set_value("series_band_cardiac", [bt.tolist(), (bc + 3.4).tolist()])
-                dpg.set_value("series_band_resp", [bt.tolist(), br.tolist()])
-                dpg.set_value("series_band_mayer", [bt.tolist(), (bm - 3.4).tolist()])
+                if stream_bundle.resp_ready and len(br) == len(bt):
+                    dpg.set_value("series_band_resp", [bt.tolist(), br.tolist()])
+                    dpg.configure_item("series_band_resp", label="呼吸调制波 (0.15-0.45 Hz)", show=True)
+                else:
+                    dpg.configure_item(
+                        "series_band_resp",
+                        label=f"呼吸调制波 (预热 {stream_bundle.elapsed_sec:.0f}/{BANDS.min_resp_sec:.0f}s)",
+                        show=False,
+                    )
+                if stream_bundle.mayer_ready and len(bm) == len(bt):
+                    dpg.set_value("series_band_mayer", [bt.tolist(), (bm - 3.4).tolist()])
+                    dpg.configure_item("series_band_mayer", label="低频趋势 (0.05-0.15 Hz 探索性)", show=True)
+                else:
+                    dpg.configure_item(
+                        "series_band_mayer",
+                        label=f"低频趋势 (预热 {stream_bundle.elapsed_sec:.0f}/{BANDS.min_mayer_sec:.0f}s)",
+                        show=False,
+                    )
                 dpg.set_axis_limits("band_y_axis", -6.6, 6.6)
         else:
             for idx in range(self.MAX_CHANNELS):
@@ -479,8 +496,15 @@ class CamillaDesktopApp:
                 dpg.set_value(f"ch_cell_name_{idx}", tel.channel.label)
                 dpg.set_value(f"ch_cell_bpm_{idx}", f"{tel.bpm:.1f}" if tel.bpm > 0 else "弱信号")
                 dpg.set_value(f"ch_cell_pi_{idx}", f"{tel.perfusion_index:.2f} ‰")
-                dpg.set_value(f"ch_cell_lag_{idx}", f"{tel.phase_lag_ms:+.1f} ms")
-                dpg.set_value(f"ch_cell_qual_{idx}", f"PLV {tel.plv:.2f} | {tel.snr_db:+.1f} dB")
+                has_ref = tel.plv > 0.0
+                dpg.set_value(
+                    f"ch_cell_lag_{idx}",
+                    f"{tel.phase_lag_ms:+.1f} ms" if (has_ref and tel.snr_db >= -2.5) else "--",
+                )
+                dpg.set_value(
+                    f"ch_cell_qual_{idx}",
+                    f"PLV {tel.plv:.2f} | {tel.snr_db:+.1f} dB" if has_ref else f"PLV -- | {tel.snr_db:+.1f} dB",
+                )
 
                 p_max = max(float(np.max(tel.psd_power)), 1e-8) if len(tel.psd_power) > 0 else 1.0
                 dpg.set_value(p_tag, [tel.psd_freqs_hz.tolist(), (tel.psd_power / p_max).tolist()])
@@ -500,7 +524,7 @@ class CamillaDesktopApp:
         else:
             dpg.configure_item("series_tscan", show=False)
 
-        dpg.set_axis_limits("psd_x_axis", 0.10, 3.6)
+        dpg.set_axis_limits("psd_x_axis", 0.10, BANDS.cardiac_display_hz[1])
         dpg.set_axis_limits("psd_y_axis", -0.05, 1.12)
 
         if ch_ids:

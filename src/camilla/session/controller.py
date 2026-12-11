@@ -14,6 +14,7 @@ import numpy as np
 from camilla.analytics.processor import SpatialPhysiologyAnalyzer
 from camilla.assets_manager import ModelAssetManager
 from camilla.domain.models import (
+    BANDS,
     CHANNEL_PALETTE_RGBA,
     AnalyticsSnapshot,
     DetectorMode,
@@ -100,8 +101,8 @@ class WorkbenchController:
         }
         self._toolbox = ToolboxNeuralEngine(self._assets)
         self._sampler = SpatialGridSampler(rows=8, cols=8)
-        self._buffer = TemporalGridBuffer(max_seconds=16.0, target_fs=30.0)
-        self._streamer = CausalWaveformStreamer(fs=30.0, history_sec=12.0)
+        self._buffer = TemporalGridBuffer(max_seconds=BANDS.buffer_max_sec, target_fs=30.0)
+        self._streamer = CausalWaveformStreamer(fs=30.0, history_sec=BANDS.buffer_max_sec)
         self._analyzer = SpatialPhysiologyAnalyzer(fs=30.0)
         self._exporter = CSVSessionExporter()
 
@@ -109,6 +110,10 @@ class WorkbenchController:
         self._camera_index: int = self._cameras[0].index if self._cameras else 0
 
         self._state_lock = threading.Lock()
+        self._pipeline_gen: int = 0
+        self._last_analytics_gen: int = -1
+        self._last_buf_epoch: int = -1
+        self._last_target_kind: TargetKind = TargetKind.NONE
         self._source_mode = initial_source
         self._detector_mode = DetectorMode.AUTO
         self._extractor_kind = ExtractorKind.POS
@@ -123,6 +128,7 @@ class WorkbenchController:
         self._source_message = ""
         self._latest_rgba = np.zeros((self.FRAME_H, self.FRAME_W, 4), dtype=np.float32)
         self._latest_rgba[:, :, 3] = 1.0
+        self._latest_frame_wh: tuple[int, int] = (self.FRAME_W, self.FRAME_H)
         self._latest_bbox: tuple[int, int, int, int] = (0, 0, self.FRAME_W, self.FRAME_H)
         self._latest_zone_tags: dict[tuple[int, int], str] = {}
         self._latest_snapshot: Optional[AnalyticsSnapshot] = None
@@ -130,21 +136,22 @@ class WorkbenchController:
         self._channels: list[MonitoringChannel] = []
         self._seed_default_channels(8, 8)
 
-        self._running = False
+        self._stop_event: Optional[threading.Event] = None
         self._capture_thread: Optional[threading.Thread] = None
         self._analytics_thread: Optional[threading.Thread] = None
 
     def _seed_default_channels(self, rows: int, cols: int) -> None:
-        r_top = max(0, min(rows - 1, rows // 4))
+        # Place CH-1 on forehead core (row ~15-20%, above eyebrows) and CH-2 on cheek core
+        r_forehead = max(0, min(rows - 1, max(1, rows // 6) if rows >= 6 else 0))
         c_mid = max(0, min(cols - 1, cols // 2))
-        r_cheek = max(0, min(rows - 1, (rows * 3) // 5))
-        c_left = max(0, min(cols - 1, cols // 3))
+        r_cheek = max(0, min(rows - 1, int(round(rows * 0.56))))
+        c_left = max(0, min(cols - 1, int(round(cols * 0.28))))
         self._channels = [
             MonitoringChannel(
                 channel_id="CH-1",
                 name="",
                 color_rgba=CHANNEL_PALETTE_RGBA[0],
-                cells=frozenset({GridCell(r_top, c_mid)}),
+                cells=frozenset({GridCell(r_forehead, c_mid)}),
             ),
             MonitoringChannel(
                 channel_id="CH-2",
@@ -156,27 +163,61 @@ class WorkbenchController:
 
     # ---- Lifecycle ----
 
-    def start(self) -> None:
-        if self._running:
-            return
+    def _workers_alive(self) -> bool:
+        cap_alive = self._capture_thread is not None and self._capture_thread.is_alive()
+        ana_alive = self._analytics_thread is not None and self._analytics_thread.is_alive()
+        return cap_alive or ana_alive
+
+    def start(self, allow_model_download: bool = True) -> bool:
+        """Start background capture and analytics workers.
+
+        Refuses to launch a second set of workers if a previous stop() timed out
+        and an older worker is still blocked.
+        """
+        if self._workers_alive():
+            if self._stop_event is not None and not self._stop_event.is_set():
+                return True
+            log.warning("Previous worker threads have not exited yet; refusing concurrent restart")
+            return False
+
+        self._auto_det.ensure_initialized(allow_download=allow_model_download)
         self._request_source(self._source_mode, self._camera_index)
         self._apply_pending_requests()  # open synchronously once at launch
-        self._running = True
-        self._capture_thread = threading.Thread(target=self._capture_loop, daemon=True, name="camilla-capture")
-        self._analytics_thread = threading.Thread(target=self._analytics_loop, daemon=True, name="camilla-analytics")
+
+        stop_event = threading.Event()
+        self._stop_event = stop_event
+        self._capture_thread = threading.Thread(
+            target=self._capture_loop, args=(stop_event,), daemon=True, name="camilla-capture"
+        )
+        self._analytics_thread = threading.Thread(
+            target=self._analytics_loop, args=(stop_event,), daemon=True, name="camilla-analytics"
+        )
         self._capture_thread.start()
         self._analytics_thread.start()
+        return True
 
-    def stop(self) -> None:
-        self._running = False
+    def stop(self, timeout: float = 3.0) -> bool:
+        """Signal workers to stop and release native handles only once they exit."""
+        if self._stop_event is not None:
+            self._stop_event.set()
         if self._capture_thread is not None:
-            self._capture_thread.join(timeout=2.0)
+            self._capture_thread.join(timeout=timeout)
         if self._analytics_thread is not None:
-            self._analytics_thread.join(timeout=2.0)
-        if self._source is not None:
-            self._source.close()
-        self._auto_det.close()
-        self._custom_det_close()
+            self._analytics_thread.join(timeout=timeout)
+
+        if not self._workers_alive():
+            self._stop_event = None
+            self._capture_thread = None
+            self._analytics_thread = None
+            if self._source is not None:
+                self._source.close()
+                self._source = None
+            self._auto_det.close()
+            self._custom_det_close()
+            return True
+
+        log.warning("Worker thread still running after stop() timeout; deferring cleanup")
+        return False
 
     def _custom_det_close(self) -> None:
         close = getattr(self._custom_det, "close", None)
@@ -228,16 +269,21 @@ class WorkbenchController:
             self._hand_det.reset()
             self._buffer.clear()
             self._streamer.clear()
-            self._analyzer.reset_tracker()
+            self._toolbox.clear_result()
+            # Increment pipeline generation; analytics thread observes gen change and
+            # resets its own analyzer state without concurrent mutation or stale writeback.
             with self._state_lock:
+                self._pipeline_gen += 1
                 self._latest_snapshot = None
 
     def _create_source(self, mode: SourceMode, camera_index: int) -> tuple[FrameSource, SourceMode, str]:
         if mode == SourceMode.WEBCAM:
+            # Capture native HD (1280x720 -> center-cropped 960x720 4:3) for 2.25x more
+            # photons per grid cell; falls back seamlessly on 640x480 webcams.
             cam = WebcamFrameSource(
                 camera_index=camera_index,
-                width=self.FRAME_W,
-                height=self.FRAME_H,
+                width=1280,
+                height=720,
                 target_fps=30,
             )
             if cam.open():
@@ -313,12 +359,15 @@ class WorkbenchController:
 
     def handle_canvas_click(self, px_x: float, px_y: float) -> None:
         with self._state_lock:
+            fw, fh = self._latest_frame_wh
+            fx = px_x * (fw / float(self.FRAME_W))
+            fy = px_y * (fh / float(self.FRAME_H))
             bx, by, bw, bh = self._latest_bbox
             rows, cols = self._sampler.rows, self._sampler.cols
-            if not (bx <= px_x < bx + bw and by <= px_y < by + bh):
+            if not (bx <= fx < bx + bw and by <= fy < by + bh):
                 return
-            col = int((px_x - bx) * cols / max(bw, 1))
-            row = int((px_y - by) * rows / max(bh, 1))
+            col = int((fx - bx) * cols / max(bw, 1))
+            row = int((fy - by) * rows / max(bh, 1))
             col = max(0, min(cols - 1, col))
             row = max(0, min(rows - 1, row))
             cell = GridCell(row=row, col=col)
@@ -423,13 +472,19 @@ class WorkbenchController:
             return self._custom_det
         return self._auto_det
 
-    def _capture_loop(self) -> None:
-        while self._running:
-            try:
-                self._capture_step()
-            except Exception:  # keep the pipeline alive; one bad frame must not freeze the UI
-                log.exception("capture step failed")
-                time.sleep(0.05)
+    def _capture_loop(self, stop_event: threading.Event) -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    self._capture_step()
+                except Exception:  # keep the pipeline alive; one bad frame must not freeze the UI
+                    log.exception("capture step failed")
+                    stop_event.wait(0.05)
+        finally:
+            # Only close self._source if this generation is still the active owner
+            if self._stop_event is stop_event and self._source is not None:
+                self._source.close()
+                self._source = None
 
     def _capture_step(self) -> None:
         self._apply_pending_requests()
@@ -443,8 +498,7 @@ class WorkbenchController:
             return
 
         ts, frame_bgr = item
-        if frame_bgr.shape[1] != self.FRAME_W or frame_bgr.shape[0] != self.FRAME_H:
-            frame_bgr = cv2.resize(frame_bgr, (self.FRAME_W, self.FRAME_H))
+        fh, fw = frame_bgr.shape[:2]
 
         with self._state_lock:
             det_strategy = self._active_detector()
@@ -464,13 +518,13 @@ class WorkbenchController:
         rgba_float = self._compose_overlay(frame_bgr, detection, rows, cols, layer, opacity, snap, channels)
         with self._state_lock:
             self._latest_rgba = rgba_float
+            self._latest_frame_wh = (fw, fh)
             self._latest_bbox = detection.bbox
             self._latest_zone_tags = dict(detection.zone_tags)
 
-    def _analytics_loop(self) -> None:
+    def _analytics_loop(self, stop_event: threading.Event) -> None:
         tick_counter = 0
-        while self._running:
-            time.sleep(0.10)  # 10 Hz analytics refresh
+        while not stop_event.wait(0.10):  # 10 Hz analytics refresh, wakes immediately on stop
             try:
                 self._analytics_step(tick_counter)
             except Exception:
@@ -480,23 +534,46 @@ class WorkbenchController:
     STALE_AFTER_SEC = 1.0
 
     def _analytics_step(self, tick_counter: int) -> None:
-        tb_enabled = self._toolbox.state.enabled
-        win = self._buffer.get_resampled(include_crops=tb_enabled)
-        if win is None or (time.perf_counter() - float(win.timestamps[-1])) > self.STALE_AFTER_SEC:
-            # Subject lost: never keep showing old numbers as if they were live.
-            with self._state_lock:
-                self._latest_snapshot = None
-            return
-
         with self._state_lock:
+            gen = self._pipeline_gen
             extractor = self._extractors[self._extractor_kind]
             channels = list(self._channels)
             rows, cols = self._sampler.rows, self._sampler.cols
 
+        if gen != self._last_analytics_gen:
+            self._analyzer.reset_tracker()
+            self._last_analytics_gen = gen
+            self._last_buf_epoch = -1
+            self._last_target_kind = TargetKind.NONE
+
+        tb_enabled = self._toolbox.state.enabled
+        win = self._buffer.get_resampled(include_crops=tb_enabled)
+        if win is None or (time.perf_counter() - win.last_arrival_wall) > self.STALE_AFTER_SEC:
+            # Subject lost or no fresh arrivals: reset HR tracker and clear stale display
+            self._analyzer.reset_tracker()
+            self._last_target_kind = TargetKind.NONE
+            with self._state_lock:
+                if self._pipeline_gen == gen:
+                    self._latest_snapshot = None
+            return
+
+        if win.epoch != self._last_buf_epoch or (
+            self._last_target_kind != TargetKind.NONE and win.target_kind != self._last_target_kind
+        ):
+            self._analyzer.reset_tracker()
+        self._last_buf_epoch = win.epoch
+        self._last_target_kind = win.target_kind
+
         # Run TS-CAN every 3rd analytics tick (~3.3 Hz) when enabled
         tb_state = self._toolbox.state
         if tb_enabled and win.crops_72_rgb is not None and (tick_counter % 3 == 0):
-            tb_state = self._toolbox.infer(win.timestamps, win.crops_72_rgb, (rows, cols), fs=30.0)
+            tb_state = self._toolbox.infer(
+                win.timestamps,
+                win.crops_72_rgb,
+                (rows, cols),
+                fs=30.0,
+                target_kind=win.target_kind,
+            )
 
         # Sync channel anatomical zone names if initially empty
         named_channels: list[MonitoringChannel] = []
@@ -518,9 +595,13 @@ class WorkbenchController:
             extractor=extractor,
             selected_channels=named_channels,
             toolbox_state=tb_state,
+            mean_motion_level=win.mean_motion_level,
+            max_frame_gap_sec=win.max_frame_gap_sec,
         )
+        # Discard snapshot if pipeline generation or buffer epoch changed mid-analysis
         with self._state_lock:
-            self._latest_snapshot = snapshot
+            if self._pipeline_gen == gen and self._buffer.epoch == win.epoch:
+                self._latest_snapshot = snapshot
 
     def _compose_overlay(
         self,
@@ -562,8 +643,9 @@ class WorkbenchController:
                             norm_v = (float(snap.phase_ms_map[r, c]) + 80.0) / 160.0
                             rgb_c = _colormap_value(norm_v, diverging=True)
                         else:
-                            if snap.toolbox.enabled and snap.toolbox.attention_grid is not None:
-                                norm_v = float(snap.toolbox.attention_grid[r, c])
+                            att = snap.toolbox.attention_grid
+                            if snap.toolbox.enabled and att is not None and att.shape == (rows, cols):
+                                norm_v = float(att[r, c])
                             else:
                                 norm_v = (float(snap.snr_db_map[r, c]) + 4.0) / 14.0
                             rgb_c = _colormap_value(norm_v, diverging=False)
@@ -611,7 +693,9 @@ class WorkbenchController:
                                 cv2.LINE_AA,
                             )
 
-        # Convert BGR uint8 -> RGBA float32 [0, 1] for DearPyGui raw texture
+        # Resize overlaid canvas to fixed UI texture size and convert BGR -> RGBA float32
+        if canvas.shape[1] != self.FRAME_W or canvas.shape[0] != self.FRAME_H:
+            canvas = cv2.resize(canvas, (self.FRAME_W, self.FRAME_H), interpolation=cv2.INTER_AREA)
         rgb = cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
         alpha_ch = np.ones((self.FRAME_H, self.FRAME_W, 1), dtype=np.float32)
         return np.concatenate([rgb, alpha_ch], axis=-1)

@@ -14,6 +14,46 @@ from typing import Optional
 import numpy as np
 
 
+@dataclass(frozen=True)
+class PhysiologicalBands:
+    """Single source of truth for frequency bands, windows, and heuristic gates.
+
+    Note: Quality gates below are engineering heuristics (not clinically
+    calibrated bounds); `max_motion_level` measures stabilized ROI box shift
+    and does not capture localized facial expressions or ambient light flicker.
+    """
+
+    # Cardiac harmonic-preserving passband (0.70-5.20 Hz) keeps 2nd harmonic intact
+    # across the entire HR search range [0.75, 2.50] Hz (45-150 BPM).
+    # Standard rPPG in-band SNR & clean waveform display use [0.70, 3.20] Hz so
+    # 3.2-5.5 Hz camera shot noise does not swamp SNR or visual traces.
+    cardiac_filter_hz: tuple[float, float] = (0.70, 5.20)
+    cardiac_display_hz: tuple[float, float] = (0.70, 3.20)
+    hr_search_hz: tuple[float, float] = (0.75, 2.50)
+    respiratory_hz: tuple[float, float] = (0.15, 0.45)
+    mayer_hz: tuple[float, float] = (0.05, 0.15)
+    noise_band_hz: tuple[float, float] = (0.65, 3.20)
+
+    # Window durations:
+    # - Cardiac HR/SNR/PLV slice trailing 10 s (sharp HR resolution without 25 s HRV smearing)
+    # - Full 25 s buffer serves respiratory (>= 12 s) and exploratory low-freq trend (>= 20 s)
+    cardiac_window_sec: float = 10.0
+    min_hr_sec: float = 8.0
+    min_resp_sec: float = 12.0
+    min_mayer_sec: float = 20.0
+    buffer_max_sec: float = 25.0
+
+    # Heuristic signal-quality thresholds
+    min_effective_fps: float = 12.0
+    max_frame_gap_sec: float = 0.35
+    max_motion_level: float = 0.045
+    min_ac_dc_permille: float = 0.25
+    max_ac_dc_permille: float = 80.0
+
+
+BANDS = PhysiologicalBands()
+
+
 class SourceMode(str, Enum):
     """Input video stream mode."""
 
@@ -57,9 +97,9 @@ class ExtractorKind(str, Enum):
 class HeatmapLayer(str, Enum):
     """Three core spatial microcirculation overlay layers."""
 
-    PERFUSION = "perfusion"   # Local Perfusion Index (AC/DC ‰)
-    PHASE_LAG = "phase_lag"   # Relative pulse arrival lag (ms)
-    QUALITY = "quality"       # Signal SNR / TS-CAN skin attention
+    PERFUSION = "perfusion"   # Green-channel AC/DC relative modulation (‰)
+    PHASE_LAG = "phase_lag"   # Relative optical phase offset (ms)
+    QUALITY = "quality"       # Signal SNR / TS-CAN relative attention weight
 
 
 CHANNEL_PALETTE_RGBA: tuple[tuple[int, int, int, int], ...] = (
@@ -135,9 +175,11 @@ class BandSignals:
     """Three-band physiological rhythm decomposition."""
 
     timestamps: np.ndarray
-    cardiac: np.ndarray      # 0.70 - 3.00 Hz (Heart pulsation)
-    respiratory: np.ndarray  # 0.15 - 0.45 Hz (Respiratory modulation)
-    mayer: np.ndarray        # 0.05 - 0.15 Hz (Low-freq vasomotor Mayer wave)
+    cardiac: np.ndarray      # 0.70 - 5.20 Hz (Heart pulsation + 2nd harmonic)
+    respiratory: np.ndarray  # 0.15 - 0.45 Hz (Respiratory modulation, valid >= 12s)
+    mayer: np.ndarray        # 0.05 - 0.15 Hz (Exploratory low-freq trend, valid >= 20s)
+    resp_valid: bool = False
+    mayer_valid: bool = False
 
 
 @dataclass
@@ -157,9 +199,17 @@ class ChannelTelemetry:
     plv: float               # Phase Locking Value [0, 1]
 
 
-@dataclass
+def _readonly_array(arr: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    if arr is None:
+        return None
+    copy = np.array(arr, copy=True)
+    copy.setflags(write=False)
+    return copy
+
+
+@dataclass(frozen=True)
 class ToolboxState:
-    """Optional rPPG-Toolbox TS-CAN deep neural reference state."""
+    """Immutable snapshot of optional rPPG-Toolbox TS-CAN deep neural reference."""
 
     enabled: bool = False
     is_ready: bool = False
@@ -169,6 +219,11 @@ class ToolboxState:
     bvp_wave: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     bpm: float = 0.0
     attention_grid: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "timestamps", _readonly_array(self.timestamps))
+        object.__setattr__(self, "bvp_wave", _readonly_array(self.bvp_wave))
+        object.__setattr__(self, "attention_grid", _readonly_array(self.attention_grid))
 
 
 @dataclass

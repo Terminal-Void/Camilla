@@ -45,16 +45,18 @@ class SpatialGridSampler:
             )
 
         bx, by, bw, bh = detection.bbox
-        if bw < r_cnt or bh < c_cnt:
+        # Width maps to columns (c_cnt), height maps to rows (r_cnt).
+        # Mark undersized ROIs as TargetKind.NONE so all-zero placeholders never enter DSP.
+        if bw < c_cnt or bh < r_cnt or bw <= 0 or bh <= 0:
             return GridFrameSample(
                 timestamp=timestamp,
                 grid_rgb=np.zeros((r_cnt, c_cnt, 3), dtype=np.float32),
                 skin_coverage=np.zeros((r_cnt, c_cnt), dtype=np.float32),
                 motion_level=motion_level,
-                target_kind=detection.kind,
-                target_label=detection.label,
-                zone_tags=detection.zone_tags,
-                crop_72_rgb=detection.crop_72_rgb,
+                target_kind=TargetKind.NONE,
+                target_label="检测区域过小",
+                zone_tags={},
+                crop_72_rgb=None,
             )
 
         if detection.subpixel_center is not None:

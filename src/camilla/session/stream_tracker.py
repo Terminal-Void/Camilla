@@ -17,7 +17,7 @@ from typing import Optional
 import numpy as np
 from scipy import signal as sp_signal
 
-from camilla.domain.models import ExtractorKind, GridFrameSample, MonitoringChannel, TargetKind
+from camilla.domain.models import BANDS, ExtractorKind, GridFrameSample, MonitoringChannel, TargetKind
 
 
 @dataclass
@@ -27,22 +27,24 @@ class ScrollingTraceBundle:
     channel_traces: dict[str, tuple[np.ndarray, np.ndarray]]
     global_trace: tuple[np.ndarray, np.ndarray]
     focus_bands: Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
+    elapsed_sec: float = 0.0
+    resp_ready: bool = False
+    mayer_ready: bool = False
 
 
 class CausalWaveformStreamer:
     """Stateful per-frame causal POS/CHROM + Butterworth IIR streamer."""
 
-    def __init__(self, fs: float = 30.0, history_sec: float = 12.0) -> None:
+    def __init__(self, fs: float = 30.0, history_sec: float = BANDS.buffer_max_sec) -> None:
         self.fs = fs
         self.history_sec = history_sec
         self._lock = threading.Lock()
-
-        self._sos_cardiac = sp_signal.butter(2, [0.78, 2.70], btype="bandpass", fs=fs, output="sos")
-        self._sos_resp = sp_signal.butter(2, [0.16, 0.45], btype="bandpass", fs=fs, output="sos")
-        self._sos_mayer = sp_signal.butter(2, [0.05, 0.15], btype="bandpass", fs=fs, output="sos")
+        self._dt_ema: float = 1.0 / fs
+        self._build_filters(fs)
 
         self._grid_shape: Optional[tuple[int, int]] = None
-        self._rgb_win: deque[np.ndarray] = deque(maxlen=int(round(1.6 * fs)))
+        self._last_target_kind: TargetKind = TargetKind.NONE
+        self._rgb_win: deque[np.ndarray] = deque(maxlen=max(12, int(round(1.6 * fs))))
         self._dc_ema: Optional[np.ndarray] = None
 
         self._zi_cardiac: Optional[np.ndarray] = None
@@ -56,12 +58,22 @@ class CausalWaveformStreamer:
         # Ring of (timestamp, cardiac_norm_flat, resp_norm_flat, mayer_norm_flat, cov_flat)
         self._points: deque[tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = deque()
 
+    def _build_filters(self, fs: float) -> None:
+        fs_c = float(np.clip(fs, 10.0, 90.0))
+        self.fs = fs_c
+        nyq = 0.48 * fs_c
+        c_lo, c_hi = BANDS.cardiac_display_hz
+        self._sos_cardiac = sp_signal.butter(2, [c_lo, min(c_hi, nyq)], btype="bandpass", fs=fs_c, output="sos")
+        self._sos_resp = sp_signal.butter(2, list(BANDS.respiratory_hz), btype="bandpass", fs=fs_c, output="sos")
+        self._sos_mayer = sp_signal.butter(2, list(BANDS.mayer_hz), btype="bandpass", fs=fs_c, output="sos")
+
     def clear(self) -> None:
         with self._lock:
             self._reset_unlocked(None)
 
     def _reset_unlocked(self, shape: Optional[tuple[int, int]]) -> None:
         self._grid_shape = shape
+        self._last_target_kind = TargetKind.NONE
         self._rgb_win.clear()
         self._points.clear()
         self._dc_ema = None
@@ -90,18 +102,33 @@ class CausalWaveformStreamer:
         n_cells = shape[0] * shape[1]
 
         with self._lock:
-            if sample.target_kind == TargetKind.NONE:
+            if sample.target_kind == TargetKind.NONE or float(np.max(sample.skin_coverage)) <= 0.0:
                 # Brief detector dropouts must not wipe the scrolling history;
                 # stale history is discarded on the next push if the gap is long.
                 return
 
             if self._grid_shape != shape or self._zi_cardiac is None:
                 self._reset_unlocked(shape)
+            elif self._last_target_kind != TargetKind.NONE and sample.target_kind != self._last_target_kind:
+                self._reset_unlocked(shape)
             elif self._points and sample.timestamp - self._points[-1][0] > 1.0:
                 self._reset_unlocked(shape)
+            self._last_target_kind = sample.target_kind
 
-            if self._points and sample.timestamp <= self._points[-1][0]:
-                return
+            if self._points:
+                dt = sample.timestamp - self._points[-1][0]
+                if dt <= 0.0:
+                    return
+                if 0.008 <= dt <= 0.20:
+                    self._dt_ema = 0.90 * self._dt_ema + 0.10 * dt
+                    est_fs = 1.0 / self._dt_ema
+                    # Re-tune IIR cutoffs if webcam drops to e.g. 15-20 FPS in dim evening light
+                    if abs(est_fs - self.fs) / max(self.fs, 1.0) > 0.18:
+                        self._build_filters(est_fs)
+                        self._rgb_win = deque(self._rgb_win, maxlen=max(12, int(round(1.6 * self.fs))))
+                        self._zi_cardiac = np.zeros((self._sos_cardiac.shape[0], 2, n_cells), dtype=np.float64)
+                        self._zi_resp = np.zeros((self._sos_resp.shape[0], 2, n_cells), dtype=np.float64)
+                        self._zi_mayer = np.zeros((self._sos_mayer.shape[0], 2, n_cells), dtype=np.float64)
 
             rgb_flat = sample.grid_rgb.reshape(n_cells, 3).astype(np.float32)
             cov_flat = sample.skin_coverage.reshape(n_cells).astype(np.float32)
@@ -180,6 +207,10 @@ class CausalWaveformStreamer:
             rows, cols = self._grid_shape
 
         t_arr = np.array([p[0] for p in pts], dtype=np.float64)
+        elapsed_sec = float(t_arr[-1] - t_arr[0])
+        resp_ready = elapsed_sec >= BANDS.min_resp_sec
+        mayer_ready = elapsed_sec >= BANDS.min_mayer_sec
+
         # Anchor smooth 60 FPS cursor closely to real wall-clock without drifting if paused
         latest_t = float(t_arr[-1])
         cursor_t = min(max(now_ts, latest_t), latest_t + 0.12)
@@ -224,12 +255,15 @@ class CausalWaveformStreamer:
 
             if idx == min(max(0, focus_channel_idx), len(channels) - 1):
                 fc = np.tensordot(c_mat[band_mask][:, cell_ids], w_arr, axes=([1], [0]))
-                fr = np.tensordot(r_mat[band_mask][:, cell_ids], w_arr, axes=([1], [0]))
-                fm = np.tensordot(m_mat[band_mask][:, cell_ids], w_arr, axes=([1], [0]))
+                fr = np.tensordot(r_mat[band_mask][:, cell_ids], w_arr, axes=([1], [0])) if resp_ready else np.zeros(0, dtype=np.float32)
+                fm = np.tensordot(m_mat[band_mask][:, cell_ids], w_arr, axes=([1], [0])) if mayer_ready else np.zeros(0, dtype=np.float32)
                 focus_bands = (t_band, fc, fr, fm)
 
         return ScrollingTraceBundle(
             channel_traces=ch_traces,
             global_trace=(t_bvp, global_y),
             focus_bands=focus_bands,
+            elapsed_sec=elapsed_sec,
+            resp_ready=resp_ready,
+            mayer_ready=mayer_ready,
         )

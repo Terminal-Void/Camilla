@@ -1,4 +1,4 @@
-"""Clean CSV data exporter for physiological waveforms and spatial grid metrics."""
+"""Clean CSV data exporter with collision-safe exclusive file creation."""
 
 from __future__ import annotations
 
@@ -6,27 +6,31 @@ import csv
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-
 from camilla.domain.models import AnalyticsSnapshot
 
 
 class CSVSessionExporter:
-    """Writes current multi-channel waveforms and spatial grid maps to CSV."""
+    """Writes current multi-channel waveforms and spatial grid maps to unique CSV files."""
 
     def __init__(self, output_dir: Path | None = None) -> None:
         if output_dir is None:
             output_dir = Path.cwd() / "exports"
         self.output_dir = output_dir
 
-    def export(self, snapshot: AnalyticsSnapshot) -> tuple[Path, Path]:
+    def _allocate_pair(self) -> tuple[Path, Path]:
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        base_stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        for suffix in range(1000):
+            tag = base_stamp if suffix == 0 else f"{base_stamp}_{suffix:02d}"
+            wave_path = self.output_dir / f"waveforms_{tag}.csv"
+            grid_path = self.output_dir / f"spatial_grid_{tag}.csv"
+            if not wave_path.exists() and not grid_path.exists():
+                return wave_path, grid_path
+        raise FileExistsError("Unable to allocate unique CSV export filename")
 
-        wave_path = self.output_dir / f"waveforms_{stamp}.csv"
-        grid_path = self.output_dir / f"spatial_grid_{stamp}.csv"
+    def export(self, snapshot: AnalyticsSnapshot) -> tuple[Path, Path]:
+        wave_path, grid_path = self._allocate_pair()
 
-        # 1. Export time-synchronized multi-channel waveforms
         t_arr = snapshot.global_timestamps
         n_samples = len(t_arr)
         headers = ["time_rel_sec", "global_bvp"]
@@ -34,7 +38,7 @@ class CSVSessionExporter:
             cid = ch_tel.channel.channel_id
             headers.extend([f"{cid}_bvp", f"{cid}_respiratory", f"{cid}_mayer"])
 
-        with wave_path.open("w", newline="", encoding="utf-8") as f:
+        with wave_path.open("x", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(headers)
             for i in range(n_samples):
@@ -49,19 +53,18 @@ class CSVSessionExporter:
                     row_vals.extend([f"{bvp_v:.5f}", f"{rsp_v:.5f}", f"{may_v:.5f}"])
                 writer.writerow(row_vals)
 
-        # 2. Export 2D spatial grid perfusion & phase metrics
-        with grid_path.open("w", newline="", encoding="utf-8") as f:
+        with grid_path.open("x", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(
                 [
                     "row",
                     "col",
                     "cell_code",
-                    "skin_coverage",
-                    "perfusion_index_permille",
-                    "phase_lag_ms",
+                    "roi_coverage",
+                    "green_ac_dc_permille",
+                    "rel_phase_offset_ms",
                     "snr_db",
-                    "tissue_state",
+                    "coherence_state",
                 ]
             )
             for r in range(snapshot.grid_rows):

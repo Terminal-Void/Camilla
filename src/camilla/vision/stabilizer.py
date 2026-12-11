@@ -16,7 +16,7 @@ class BBoxStabilizer:
 
     def __init__(
         self,
-        alpha_move: float = 0.45,
+        alpha_move: float = 0.18,
         scale_hysteresis: float = 0.065,
     ) -> None:
         self.alpha_move = alpha_move
@@ -62,8 +62,8 @@ class BBoxStabilizer:
             norm_shift = pos_delta / ref_diag
             self._last_motion = 0.7 * self._last_motion + 0.3 * norm_shift
 
-            # Continuous sub-pixel translation tracking (accelerates during fast head turn)
-            gain = min(1.0, self.alpha_move + 1.8 * norm_shift)
+            # Calm micro-jitter at rest (alpha_move~0.18), accelerate smoothly on real head turns
+            gain = min(0.90, self.alpha_move + 3.0 * norm_shift)
             self._center = (1.0 - gain) * self._center + gain * meas_c
 
             # Lock integer width/height unless subject distance changes significantly (>6.5%)
