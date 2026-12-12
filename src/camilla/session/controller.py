@@ -110,6 +110,7 @@ class WorkbenchController:
         self._camera_index: int = self._cameras[0].index if self._cameras else 0
 
         self._state_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._pipeline_gen: int = 0
         self._last_analytics_gen: int = -1
         self._last_buf_epoch: int = -1
@@ -174,50 +175,52 @@ class WorkbenchController:
         Refuses to launch a second set of workers if a previous stop() timed out
         and an older worker is still blocked.
         """
-        if self._workers_alive():
-            if self._stop_event is not None and not self._stop_event.is_set():
-                return True
-            log.warning("Previous worker threads have not exited yet; refusing concurrent restart")
-            return False
+        with self._lifecycle_lock:
+            if self._workers_alive():
+                if self._stop_event is not None and not self._stop_event.is_set():
+                    return True
+                log.warning("Previous worker threads have not exited yet; refusing concurrent restart")
+                return False
 
-        self._auto_det.ensure_initialized(allow_download=allow_model_download)
-        self._request_source(self._source_mode, self._camera_index)
-        self._apply_pending_requests()  # open synchronously once at launch
+            self._auto_det.ensure_initialized(allow_download=allow_model_download)
+            self._request_source(self._source_mode, self._camera_index)
+            self._apply_pending_requests()  # open synchronously once at launch
 
-        stop_event = threading.Event()
-        self._stop_event = stop_event
-        self._capture_thread = threading.Thread(
-            target=self._capture_loop, args=(stop_event,), daemon=True, name="camilla-capture"
-        )
-        self._analytics_thread = threading.Thread(
-            target=self._analytics_loop, args=(stop_event,), daemon=True, name="camilla-analytics"
-        )
-        self._capture_thread.start()
-        self._analytics_thread.start()
-        return True
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            self._capture_thread = threading.Thread(
+                target=self._capture_loop, args=(stop_event,), daemon=True, name="camilla-capture"
+            )
+            self._analytics_thread = threading.Thread(
+                target=self._analytics_loop, args=(stop_event,), daemon=True, name="camilla-analytics"
+            )
+            self._capture_thread.start()
+            self._analytics_thread.start()
+            return True
 
     def stop(self, timeout: float = 3.0) -> bool:
         """Signal workers to stop and release native handles only once they exit."""
-        if self._stop_event is not None:
-            self._stop_event.set()
-        if self._capture_thread is not None:
-            self._capture_thread.join(timeout=timeout)
-        if self._analytics_thread is not None:
-            self._analytics_thread.join(timeout=timeout)
+        with self._lifecycle_lock:
+            if self._stop_event is not None:
+                self._stop_event.set()
+            if self._capture_thread is not None:
+                self._capture_thread.join(timeout=timeout)
+            if self._analytics_thread is not None:
+                self._analytics_thread.join(timeout=timeout)
 
-        if not self._workers_alive():
-            self._stop_event = None
-            self._capture_thread = None
-            self._analytics_thread = None
-            if self._source is not None:
-                self._source.close()
-                self._source = None
-            self._auto_det.close()
-            self._custom_det_close()
-            return True
+            if not self._workers_alive():
+                self._stop_event = None
+                self._capture_thread = None
+                self._analytics_thread = None
+                if self._source is not None:
+                    self._source.close()
+                    self._source = None
+                self._auto_det.close()
+                self._custom_det_close()
+                return True
 
-        log.warning("Worker thread still running after stop() timeout; deferring cleanup")
-        return False
+            log.warning("Worker thread still running after stop() timeout; deferring cleanup")
+            return False
 
     def _custom_det_close(self) -> None:
         close = getattr(self._custom_det, "close", None)

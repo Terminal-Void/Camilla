@@ -325,6 +325,20 @@ def test_blocked_capture_thread_prevents_concurrent_restart() -> None:
     assert ctrl.stop(timeout=2.0) is True
 
 
+def test_concurrent_start_is_single_flight() -> None:
+    """Concurrent callers must share one worker generation."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ctrl = WorkbenchController(initial_source=SourceMode.PHANTOM)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: ctrl.start(allow_model_download=False), range(2)))
+
+    assert results == [True, True]
+    assert ctrl._capture_thread is not None
+    assert ctrl._analytics_thread is not None
+    assert ctrl.stop(timeout=2.0) is True
+
+
 def test_target_kind_switch_clears_buffer_and_streamer() -> None:
     """Switching from FACE to HAND_SKIN must clear previous target frames immediately."""
     from camilla.domain import ExtractorKind
