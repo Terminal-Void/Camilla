@@ -2,7 +2,29 @@
 
 基于跨平台 `DearPyGui`、多模态皮肤目标识别与远程光学容积描记（rPPG / iPPG）的生命科学桌面监测系统。支持通过普通摄像头实时提取心率、呼吸调制与空间网格光学灌注特征，并对任意点选/组合的多个皮肤分区同步绘制实时血容积脉搏波（BVP）。
 
-## 快速运行
+## 静态网页版 · Rust + WebAssembly
+
+网页版位于 [web/](web/)。首次打开会在合成肖像的皮肤网格上生成 25 秒模拟样本，设定心率为 72 BPM、呼吸率为 15 RPM，并叠加 0.10 Hz 慢波。页面显示的数值来自实际计算。点击「摄像头」后可选择人脸、手掌或手动框选。点击或拖选网格可以添加分区，最多同时观察 4 个通道。
+
+使用 Rust、Node.js 和 pnpm 构建。本项目验证过 Rust 1.92、Node.js 24 和 pnpm 12。
+
+```bash
+cd web
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked --root target/tools
+pnpm install --frozen-lockfile
+pnpm build
+pnpm preview
+```
+
+`pnpm preview` 使用 Python 3 在 `http://127.0.0.1:4173/` 提供静态文件。部署时把 **`web/dist/` 中的全部内容** 放到同一静态目录，保留 `vision/` 子目录。支持站点子路径。摄像头需要 HTTPS 或本机地址，以及支持 `requestVideoFrameCallback` 的浏览器。服务器应以 `application/wasm` 提供 `.wasm`，以 JavaScript 类型提供 `.js` 和 `.mjs`。
+
+- [构建脚本](web/build.mjs) 优先复用已有产物、`assets/models/` 或 `~/.cache/camilla/models/` 中的人脸和手部模型，缺失时从 MediaPipe 官方存储下载并核对 SHA-256。浏览器只在使用自动定位时加载对应模型。页面通过 `connect-src 'self'` 限制外部连接，开发者控制台可能显示 MediaPipe 使用统计请求被拦截。
+- [采样](web/src/sampling.rs) 按视频帧时间戳记录每格有效像素，逐帧加权后重采样到 30 Hz。[信号处理](web/src/signal.rs) 使用 1.6 秒滑窗 POS 或 CHROM、谐波评分、带内信噪比和窄带解析信号。[分区分析](web/src/lib.rs) 用最近 10 秒估计心率，计算相位时从参考信号里排除整个所选分区。无有效结果时界面显示 `—`，CSV 对应字段留空。
+- 网页版以频域零相移滤波同时生成曲线与导出数据，窗口边缘随新样本更新。呼吸率要求至少 20 秒观测，色度投影在呼吸频段的均方根至少为 1.0（工程经验值）。低频曲线用于探索性观察。TS-CAN 深度学习参考通道仅在桌面版提供。
+- 在 `web/` 下运行 `cargo test --locked` 可验证已知频率、相位、掉帧、噪声和呼吸误报等场景。
+
+## Python 桌面版快速运行
 
 ```bash
 # 使用真实摄像头启动（若无可用摄像头会自动切换至数字皮肤体模）

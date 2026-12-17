@@ -1,0 +1,15 @@
+{
+  "name": "camilla-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "preview": "python3 -m http.server 4173 --bind 127.0.0.1 --directory dist"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "5.2.8",
+    "@mediapipe/tasks-vision": "1.4.0",
+    "esbuild": "0.27.2",
+    "lucide": "1.94.0"
+  }
+}
