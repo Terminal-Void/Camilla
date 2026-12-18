@@ -25,16 +25,17 @@ pnpm preview
 
 `pnpm preview` 使用 Python 3 在 `http://127.0.0.1:4173/` 提供静态文件。部署时把 **`web/dist/` 中的全部内容** 放到同一静态目录，保留 `vision/` 子目录。支持站点子路径。摄像头需要 HTTPS 或本机地址，以及支持 `requestVideoFrameCallback` 的浏览器。服务器应以 `application/wasm` 提供 `.wasm`，以 JavaScript 类型提供 `.js` 和 `.mjs`。
 
-**Cloudflare Pages** 连接 GitHub 仓库时可使用以下配置。[构建脚本](web/build-pages.sh) 会准备 Rust 1.92、WASM 编译目标和对应版本的 `wasm-bindgen`，按锁文件安装依赖并运行 `pnpm build`。
+**Cloudflare Workers Builds** 连接 GitHub 仓库时使用以下配置。[构建脚本](web/build-pages.sh) 会准备 Rust 1.92、WASM 编译目标和对应版本的 `wasm-bindgen`，按锁文件安装依赖并运行 `pnpm build`。[Wrangler 配置](web/wrangler.jsonc) 将 `web/dist/` 作为站点根目录，只发布该目录中的静态文件。
 
 | 设置 | 值 |
 | --- | --- |
 | 生产分支 | `codex/rust-wasm` |
-| 框架预设 | `None` |
 | 根目录 | `web` |
 | 构建命令 | `bash build-pages.sh` |
-| 构建输出目录 | `dist` |
+| 部署命令 | `npx wrangler deploy` |
 | 环境变量 | `SKIP_DEPENDENCY_INSTALL=1`，由脚本统一安装依赖 |
+
+使用 Cloudflare Pages 时，选择框架预设 `None`，构建输出目录填 `dist`，沿用上表中的根目录、构建命令和环境变量。Pages 直接发布构建输出目录。
 
 - [构建脚本](web/build.mjs) 优先复用已有产物、`assets/models/` 或 `~/.cache/camilla/models/` 中的人脸和手部模型，缺失时从 MediaPipe 官方存储下载并核对 SHA-256。浏览器只在使用自动定位时加载对应模型。页面通过 `connect-src 'self'` 限制外部连接，开发者控制台可能显示 MediaPipe 使用统计请求被拦截。
 - [采样](web/src/sampling.rs) 按视频帧时间戳记录各格颜色，按有效像素加权并重采样到 30 Hz。高帧率输入先做三点平滑以减轻混叠。心搏估计要求全局和分区的有效采样率均达到约 12 帧/秒。帧间隔超过 0.25 秒或定位框突然大幅跳动时重新采集。手动框选使用固定区域，无法跟踪目标位移。
