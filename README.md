@@ -25,6 +25,17 @@ pnpm preview
 
 `pnpm preview` 使用 Python 3 在 `http://127.0.0.1:4173/` 提供静态文件。部署时把 **`web/dist/` 中的全部内容** 放到同一静态目录，保留 `vision/` 子目录。支持站点子路径。摄像头需要 HTTPS 或本机地址，以及支持 `requestVideoFrameCallback` 的浏览器。服务器应以 `application/wasm` 提供 `.wasm`，以 JavaScript 类型提供 `.js` 和 `.mjs`。
 
+**Cloudflare Pages** 连接 GitHub 仓库时可使用以下配置。[构建脚本](web/build-pages.sh) 会准备 Rust 1.92、WASM 编译目标和对应版本的 `wasm-bindgen`，按锁文件安装依赖并运行 `pnpm build`。
+
+| 设置 | 值 |
+| --- | --- |
+| 生产分支 | `codex/rust-wasm` |
+| 框架预设 | `None` |
+| 根目录 | `web` |
+| 构建命令 | `bash build-pages.sh` |
+| 构建输出目录 | `dist` |
+| 环境变量 | `SKIP_DEPENDENCY_INSTALL=1`，由脚本统一安装依赖 |
+
 - [构建脚本](web/build.mjs) 优先复用已有产物、`assets/models/` 或 `~/.cache/camilla/models/` 中的人脸和手部模型，缺失时从 MediaPipe 官方存储下载并核对 SHA-256。浏览器只在使用自动定位时加载对应模型。页面通过 `connect-src 'self'` 限制外部连接，开发者控制台可能显示 MediaPipe 使用统计请求被拦截。
 - [采样](web/src/sampling.rs) 按视频帧时间戳记录各格颜色，按有效像素加权并重采样到 30 Hz。高帧率输入先做三点平滑以减轻混叠。心搏估计要求全局和分区的有效采样率均达到约 12 帧/秒。帧间隔超过 0.25 秒或定位框突然大幅跳动时重新采集。手动框选使用固定区域，无法跟踪目标位移。
 - [心搏分析](web/src/signal.rs) 用 1.6 秒滑窗进行 POS 或 CHROM 投影，在最近 8–10 秒内搜索每分钟 45–150 次的节律。按基频和二次谐波功率之和评分，要求基频功率至少达到 0.15–5.20 Hz 最强峰的 10%。心搏搜索范围内若有其他独立峰功率超过得分的 80%，则暂缓读数。另用原始颜色核对基频，要求绿光基频调制幅度至少为 0.25‰ 且达到带内幅度的 10%，RGB 相对变化中去除共同亮度后的能量占比至少为 4%。这些门限是用于减少误报的工程经验值，微弱信号也可能被过滤。

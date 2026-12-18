@@ -7,7 +7,11 @@ import { build } from 'esbuild'
 
 const run = (cmd, args) => execFileSync(cmd, args, { stdio: 'inherit' })
 const target = 'wasm32-unknown-unknown'
-run('cargo', ['build', '--locked', '--release', '--target', target])
+// Keep local toolchain and dependency paths out of public WASM panic messages.
+const remap = [homedir(), process.env.CARGO_HOME, process.env.RUSTUP_HOME]
+  .filter(Boolean).map(path => `--remap-path-prefix=${path}=.`)
+run('cargo', ['build', '--locked', '--release', '--target', target,
+  '--config', `target.${target}.rustflags=${JSON.stringify(remap)}`])
 const localTool = 'target/tools/bin/wasm-bindgen'
 run(existsSync(localTool) ? localTool : 'wasm-bindgen', [
   `target/${target}/release/camilla_web.wasm`, '--target', 'web', '--no-typescript', '--out-dir', 'dist',
