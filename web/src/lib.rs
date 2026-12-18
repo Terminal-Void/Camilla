@@ -4,14 +4,15 @@ mod signal;
 mod tests;
 
 use rustfft::num_complex::Complex64;
-use sampling::{Cell, FS, Frame, HISTORY, History, MAX_GAP, Rgb};
+use sampling::{Cell, FS, Frame, HISTORY, History, Rgb};
 use serde::Serialize;
-use signal::{DISPLAY, Filters, HEART, extract, phase};
+use signal::{AMPLITUDE, DISPLAY, Filters, HEART, extract, phase};
 use wasm_bindgen::prelude::*;
 
 const CARDIAC: usize = 10;
 const MIN_HEART: usize = 8;
 const MIN_SLOW: usize = 20;
+const MIN_FPS: usize = 12;
 
 #[derive(Default, Serialize)]
 struct Metrics {
@@ -20,11 +21,13 @@ struct Metrics {
     plv: Option<f64>,
     lag: Option<f64>,
     bpm: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pulse: Vec<f64>,
 }
 
 impl Metrics {
     fn coherent(&self) -> bool {
-        self.amplitude.is_some_and(|v| (0.25..=80.0).contains(&v))
+        self.amplitude.is_some_and(|v| AMPLITUDE.contains(&v))
             && self.plv.is_some_and(|v| v >= 0.50)
             && self.snr.is_some_and(|v| v >= -3.0)
     }
@@ -53,18 +56,20 @@ struct Snapshot {
 struct Region {
     metrics: Metrics,
     analytic: Vec<Complex64>,
+    rms: f64,
     weight: f64,
 }
 
 impl Region {
     fn measure(filters: &mut Filters, rgb: &[Rgb], raw: &[f64], f0: f64, coverage: f64) -> Self {
-        let snr = filters.spectrum(raw).snr(f0);
-        let amplitude = Some(filters.amplitude(rgb));
+        let amplitude = filters.amplitude(rgb);
+        let snr = amplitude.and_then(|_| filters.spectrum(raw).snr(f0));
         let mut analytic = filters.analytic(raw, ((f0 - 0.35).max(0.55), f0 + 0.35));
-        let rms =
-            (analytic.iter().map(|z| z.norm_sqr()).sum::<f64>() / analytic.len() as f64).sqrt();
+        let rms = (analytic.iter().map(|z| z.norm_sqr()).sum::<f64>() / analytic.len() as f64)
+            .sqrt()
+            .max(1e-6);
         for z in &mut analytic {
-            *z /= rms.max(1e-6);
+            *z /= rms;
         }
         let weight = snr.map_or(0.0, |v| coverage * (v + 5.0).clamp(0.15, 16.0));
         Self {
@@ -74,6 +79,7 @@ impl Region {
                 ..Metrics::default()
             },
             analytic,
+            rms,
             weight,
         }
     }
@@ -193,7 +199,7 @@ impl Monitor {
 impl Monitor {
     fn analyze(&mut self, groups: &[Vec<usize>]) -> Snapshot {
         let history = &self.history;
-        let (fps, gap, motion) = history.quality(CARDIAC as f64);
+        let (fps, motion) = history.quality(CARDIAC as f64);
         let all: Vec<_> = (0..self.side * self.side).collect();
         let full = history.trace(&all, HISTORY);
         // Count only contiguous samples since the last gap, including for the UI.
@@ -207,28 +213,31 @@ impl Monitor {
         let filters = &mut self.filters;
         let slow_ready = full.len() > MIN_SLOW * FS;
         let mut frequency = None;
-        result.status = if gap > MAX_GAP + 1e-8 {
-            "采样中断，正在重新采集"
-        } else if seconds + 1e-8 < MIN_HEART as f64 {
+        result.status = if seconds + 1e-8 < MIN_HEART as f64 {
             "正在采集心搏信号"
-        } else if fps + 1e-6 < 12.0 {
+        } else if fps < MIN_FPS as f64 {
             "采样帧率偏低"
         } else if motion > 0.045 {
             "运动干扰较大"
-        } else {
+        } else if let Some(amplitude) = filters.amplitude(rgb).filter(|v| AMPLITUDE.contains(v)) {
             let spectrum = filters.spectrum(&extract(rgb, self.chrom));
-            frequency = spectrum.peak(HEART, true);
+            frequency = spectrum
+                .peak(HEART, true)
+                .filter(|&f| filters.colour_supports_pulse(rgb, f, amplitude));
             result.snr = frequency.and_then(|f| spectrum.snr(f));
-            if !(0.25..=80.0).contains(&filters.amplitude(rgb)) {
-                "绿光调制幅度异常"
+            if frequency.is_none() {
+                "心搏节律不明确"
             } else if result.snr.is_none_or(|v| v < 0.0) {
-                "周期信号较弱"
+                "心搏信噪比较低"
             } else {
                 ""
             }
+        } else {
+            "绿光调制幅度异常"
         };
 
         let mut regions = Vec::new();
+        let mut pulse_scale = 1.0;
         if let Some(f0) = frequency {
             for &i in &all {
                 let cell_rgb = history.trace(&[i], CARDIAC);
@@ -243,22 +252,28 @@ impl Monitor {
         let reference = Reference::new(&regions, rgb.len());
         if let Some(f0) = frequency {
             for &i in &all {
-                if regions[i].is_some()
+                if let Some(region) = &regions[i]
+                    && region.weight > 0.0
                     && let Some(other) = reference.excluding(&regions, &[i])
                 {
                     regions[i].as_mut().unwrap().compare(&other, f0);
                 }
             }
             let visible = regions.iter().flatten().count();
-            let coherent = regions
+            let mut levels: Vec<_> = regions
                 .iter()
                 .flatten()
                 .filter(|r| r.metrics.coherent())
-                .count();
+                .map(|r| r.rms)
+                .collect();
+            let coherent = levels.len();
             if result.status.is_empty() {
                 if visible < 2 || coherent < 2 || (coherent as f64) < 0.18 * visible as f64 {
                     result.status = "空间一致性不足";
                 } else {
+                    // A single noisy cell should not set the entire map's contrast.
+                    levels.sort_unstable_by(f64::total_cmp);
+                    pulse_scale = levels[(coherent - 1) * 9 / 10];
                     let now = history.latest().unwrap().time;
                     let bpm = f0 * 60.0;
                     // Time-based smoothing keeps redraws and exports from moving the rate.
@@ -268,15 +283,18 @@ impl Monitor {
                     };
                     self.previous = Some((now, value));
                     result.bpm = Some(value);
-                    if slow_ready {
-                        result.rpm = filters.slow_bands(&full).2;
-                    }
                 }
             }
         }
         if result.bpm.is_none() {
             self.previous = None;
         }
+        let respiration_hz = if slow_ready && result.bpm.is_some() {
+            frequency.and_then(|f| filters.respiration_hz(&full, f))
+        } else {
+            None
+        };
+        result.rpm = respiration_hz.map(|f| 60.0 * f);
 
         for indices in groups {
             let mut ch = Channel::default();
@@ -286,7 +304,7 @@ impl Monitor {
                 ch.pulse = filters.wave(&raw_ch, DISPLAY);
             }
             if rgb_ch.len() > MIN_SLOW * FS {
-                (ch.resp, ch.slow, _) = filters.slow_bands(&rgb_ch);
+                (ch.resp, ch.slow) = filters.slow_bands(&rgb_ch, respiration_hz);
             }
             if let Some(f0) = frequency
                 && rgb_ch.len() >= rgb.len()
@@ -295,6 +313,7 @@ impl Monitor {
                 let raw = extract(recent, self.chrom);
                 let mut region = Region::measure(filters, recent, &raw, f0, 1.0);
                 if result.bpm.is_some()
+                    && region.weight > 0.0
                     && let Some(other) = reference.excluding(&regions, indices)
                 {
                     region.compare(&other, f0);
@@ -309,11 +328,22 @@ impl Monitor {
             result.channels.push(ch);
         }
         for region in regions {
-            let mut metrics = region.map(|r| r.metrics).unwrap_or_default();
-            if result.bpm.is_none() {
-                metrics.lag = None;
+            let Some(mut region) = region else {
+                result.cells.push(Metrics::default());
+                continue;
+            };
+            if result.bpm.is_some() && region.metrics.coherent() {
+                // Undo the per-cell normalization used for phase comparison.
+                // The map plays the last second on a shared scale across cells.
+                let start = region.analytic.len() - 1 - FS;
+                region.metrics.pulse = region.analytic[start..]
+                    .iter()
+                    .map(|z| z.re * region.rms / pulse_scale)
+                    .collect();
+            } else {
+                region.metrics.lag = None;
             }
-            result.cells.push(metrics);
+            result.cells.push(region.metrics);
         }
         result
     }

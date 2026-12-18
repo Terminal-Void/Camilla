@@ -1,23 +1,62 @@
 import { width, height } from './vision.js'
 
 export const colors = ['#7355ec', '#00a995', '#ef8841', '#4486ef']
-export const layers = {
-  amplitude: ['AC/DC (‰)', 0, 25],
+const layers = {
+  pulse: ['相对脉动', -1, 1],
   lag: ['相位 (ms)', -50, 50],
   snr: ['信噪比 (dB)', -5, 25],
   off: ['原始画面', null, null],
 }
 const palette = ['#6040eb', '#396afe', '#22c6f1', '#27e4ae', '#ffdf48', '#ff9343', '#fb4e56']
-const thermal = document.createElement('canvas').getContext('2d')
-const gradient = thermal.createLinearGradient(0, 0, 256, 0)
-palette.forEach((color, i) => gradient.addColorStop(i / (palette.length - 1), color))
-thermal.fillStyle = gradient
-thermal.fillRect(0, 0, 256, 1)
-const ramp = thermal.getImageData(0, 0, 256, 1).data
-document.getElementById('scale').style.background = `linear-gradient(90deg, ${palette.join(',')})`
+const bipolar = ['#2843db', '#008eea', '#58d6ed', '#f4f4fa', '#ffbc68', '#ff633f', '#db124b']
+
+function colorRamp(colors) {
+  const ctx = document.createElement('canvas').getContext('2d')
+  const gradient = ctx.createLinearGradient(0, 0, 256, 0)
+  colors.forEach((color, i) => gradient.addColorStop(i / (colors.length - 1), color))
+  ctx.fillStyle = gradient
+  ctx.fillRect(0, 0, 256, 1)
+  const pixels = ctx.getImageData(0, 0, 256, 1).data
+  return Array.from({length: 256}, (_, i) => `rgb(${pixels.slice(i * 4, i * 4 + 3)})`)
+}
+
+const thermalRamp = colorRamp(palette)
+const pulseRamp = colorRamp(bipolar)
+
+function scaleFor({layer, amplitudeMax}) {
+  return layer === 'amplitude' ? ['AC/DC (‰)', 0, amplitudeMax] : layers[layer]
+}
+
+export function updateLegend(settings) {
+  const [name, min, max] = scaleFor(settings)
+  const colors = settings.layer === 'pulse' ? bipolar : palette
+  document.getElementById('legend-name').textContent = name
+  document.getElementById('min').textContent = max == null ? '' : min
+  document.getElementById('max').textContent = max == null ? '' : max
+  const scale = document.getElementById('scale')
+  scale.hidden = max == null
+  scale.style.background = `linear-gradient(90deg, ${colors.join(',')})`
+}
+
+function pulseAt(samples, offset) {
+  const index = samples.length - 1 - offset
+  const left = Math.floor(index)
+  const right = Math.ceil(index)
+  return samples[left] + (samples[right] - samples[left]) * (index - left)
+}
 
 const image = document.getElementById('image').getContext('2d')
 const chart = document.getElementById('chart').getContext('2d')
+
+function markerY(used, x, cy) {
+  const preferred = Math.round(Math.max(95, Math.min(height - 98, cy + (cy < 290 ? -55 : 48))))
+  const occupied = used.filter(p => p.x === x).map(p => p.y)
+  // The nearest free position is either the preferred one or next to a label.
+  const candidates = [preferred, ...occupied.flatMap(y => [y - 53, y + 53])]
+  return candidates
+    .filter(y => y >= 95 && y <= height - 98 && occupied.every(t => Math.abs(t - y) >= 53))
+    .sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred))[0]
+}
 
 function marker(x, y, tagX, tagY, group) {
   const color = colors[group.id]
@@ -47,24 +86,26 @@ function marker(x, y, tagX, tagY, group) {
   image.fillText(`CH-${group.id + 1}`, tagX - 17, tagY + 8)
 }
 
-export function drawImage(frame, box, groups, data, settings, drag) {
+export function drawImage(frame, box, groups, data, settings, drag, offset) {
   image.clearRect(0, 0, width, height)
   image.drawImage(frame, 0, 0)
   if (box) {
     const {x, y, w, h, mask} = box
     const {layer, grid, side, opacity} = settings
-    const [, lo, hi] = layers[layer]
+    const [, lo, hi] = scaleFor(settings)
+    const ramp = layer === 'pulse' ? pulseRamp : thermalRamp
     const cw = w / side
     const ch = h / side
     image.save()
     image.clip(mask, 'evenodd')
-    if (layer !== 'off') {
+    if (hi != null) {
       image.globalAlpha = opacity
       for (const [i, cell] of (data?.cells ?? []).entries()) {
-        const v = cell[layer]
+        if ((layer === 'pulse' || layer === 'amplitude') && !cell.pulse) continue
+        const v = layer === 'pulse' ? pulseAt(cell.pulse, offset) : cell[layer]
         if (v == null) continue
-        const pos = Math.round(Math.max(0, Math.min(1, (v - lo) / (hi - lo))) * 255) * 4
-        image.fillStyle = `rgb(${ramp[pos]},${ramp[pos + 1]},${ramp[pos + 2]})`
+        const pos = Math.round(Math.max(0, Math.min(1, (v - lo) / (hi - lo))) * 255)
+        image.fillStyle = ramp[pos]
         image.fillRect(x + i % side * cw, y + Math.floor(i / side) * ch, cw, ch)
       }
     }
@@ -113,10 +154,7 @@ export function drawImage(frame, box, groups, data, settings, drag) {
       const cx = left + tw / 2
       const cy = top + th / 2
       const tagX = cx < x + w / 2 ? Math.max(65, x - 120) : Math.min(width - 65, x + w + 120)
-      let tagY = Math.max(95, Math.min(height - 98, cy + (cy < 290 ? -55 : 48)))
-      while (used.some(p => p.x === tagX && Math.abs(p.y - tagY) < 53)) {
-        tagY += tagY > height - 151 ? -212 : 53
-      }
+      const tagY = markerY(used, tagX, cy)
       used.push({x: tagX, y: tagY})
       marker(cx, cy, tagX, tagY, group)
     }
@@ -194,8 +232,9 @@ export function drawWaves(data, groups, band, seconds, offset) {
     }
     const n = seconds * 30
     const start = Math.max(0, wave.length - n - Math.ceil(offset) - 1)
+    const end = wave.length - Math.floor(offset)
     let peak = 0.05
-    for (let j = start; j < wave.length; j++) peak = Math.max(peak, Math.abs(wave[j]))
+    for (let j = start; j < end; j++) peak = Math.max(peak, Math.abs(wave[j]))
     chart.save()
     chart.beginPath()
     chart.rect(left, mid - rowHeight / 2, right - left, rowHeight)
@@ -204,7 +243,7 @@ export function drawWaves(data, groups, band, seconds, offset) {
     chart.lineJoin = 'round'
     chart.lineWidth = 1.9
     chart.beginPath()
-    for (let j = start; j < wave.length; j++) {
+    for (let j = start; j < end; j++) {
       const x = right - (wave.length - 1 - j - offset) * (right - left) / n
       chart.lineTo(x, mid - wave[j] / peak * rowHeight * 0.38)
     }

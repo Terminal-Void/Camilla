@@ -4,13 +4,13 @@ import {
   Download, Layers, Grid3x3, Scan, Maximize, HeartPulse, Wind, Signal, Clock3, RotateCcw, X,
 } from 'lucide'
 import { canvas, width, height, pixels, rectangle, demoFace, createDetector, drawVideo } from './vision.js'
-import { drawImage, drawWaves, layers, colors } from './render.js'
+import { drawImage, drawWaves, updateLegend, colors } from './render.js'
 
 const $ = id => document.getElementById(id)
 const icons = { AudioLines, ShieldCheck, CircleHelp, Settings, ScanFace, Video, Pause, Play,
   Download, Layers, Grid3x3, Scan, Maximize, HeartPulse, Wind, Signal, Clock3, RotateCcw, X }
 const format = (value, digits = 1) => value == null ? '—' : value.toFixed(digits)
-const settings = { side: 8, chrom: false, grid: false, layer: 'amplitude', opacity: 0.52 }
+const settings = { side: 8, chrom: false, grid: false, layer: 'pulse', opacity: 0.52, amplitudeMax: null }
 const frame = canvas()
 const portrait = new Image()
 portrait.src = './phantom.webp'
@@ -27,6 +27,8 @@ let analyzedAt = 0
 let lastSample = 0
 let lastFrame = 0
 let demoIndex = 0
+let videoTime = 0
+let snapshotTime = 0
 let selecting = false
 let noticeTimer
 
@@ -74,9 +76,10 @@ function rows() {
 
 function display() {
   $('bpm').textContent = format(data?.bpm)
-  $('rpm').textContent = format(data?.rpm)
+  $('rpm').textContent = format(data?.rpm, 0)
   $('snr').textContent = format(data?.snr)
-  $('sampling').textContent = `${settings.chrom ? 'CHROM' : 'POS'} · ${format(data?.fps || null, 0)} FPS`
+  const fps = data?.fps
+  $('sampling').textContent = `${settings.chrom ? 'CHROM' : 'POS'} · ${format(fps || null, Number.isInteger(fps) ? 0 : 1)} FPS`
   $('export').disabled = !data?.channels.some(channel => channel.pulse.length)
   groups.forEach((_, i) => {
     const m = data?.channels[i]?.metrics
@@ -87,30 +90,57 @@ function display() {
   let message = data?.status
   if (waiting) message = `心搏预热 ${Math.floor(data.seconds)} / 8 秒`
   if (data?.bpm && data.seconds < 20) message = `呼吸预热 ${Math.floor(data.seconds)} / 20 秒`
-  $('capture').textContent = (source === 'demo' ? '模拟信号' : '摄像头') + (message ? ` · ${message}` : '')
+  if (data?.bpm && data.seconds >= 20 && data.rpm == null) message = '呼吸节律不明确'
+  const label = source === 'demo' ? '模拟信号 · 左颊幅度周期变化' : '摄像头'
+  $('capture').textContent = label + (message ? ` · ${message}` : '')
   render()
 }
 
+// Play one second behind capture so both views use measured samples
+// between analyses and stay clear of the filter's right edge.
+function sampleOffset() {
+  const age = source === 'demo' ? elapsed * 0.03 - demoIndex : (videoTime - snapshotTime) * 30
+  return Math.max(0, 30 - age)
+}
+
+function paint() {
+  drawImage(frame.canvas, box, groups, data, settings, drag, sampleOffset())
+}
+
 function render() {
-  drawImage(frame.canvas, box, groups, data, settings, drag)
+  paint()
   plot()
 }
 
 function plot() {
-  const offset = running ? Math.max(0, 7.5 - (performance.now() - analyzedAt) * 0.03) : 0
-  drawWaves(data, groups, band, +$('duration').value, offset)
+  drawWaves(data, groups, band, +$('duration').value, sampleOffset())
 }
 
 function analyze() {
   data = JSON.parse(monitor.snapshot(JSON.stringify(groups.map(g => g.cells))))
   analyzedAt = performance.now()
+  snapshotTime = videoTime
+  if (!data.seconds && settings.amplitudeMax != null) {
+    settings.amplitudeMax = null
+    updateLegend(settings)
+  }
+  if (data.bpm && settings.amplitudeMax == null) {
+    // Set the AC/DC scale once per acquisition, with headroom for later changes.
+    const values = data.cells.filter(c => c.pulse).map(c => c.amplitude).sort((a, b) => a - b)
+    const p90 = values[Math.floor((values.length - 1) * 0.9)]
+    settings.amplitudeMax = Math.min(80, Math.ceil(1.5 * p90))
+    updateLegend(settings)
+  }
   display()
 }
 
 function resetSignals() {
   monitor.clear()
   lastSample = 0
+  videoTime = snapshotTime = 0
   data = null
+  settings.amplitudeMax = null
+  updateLegend(settings)
   display()
 }
 
@@ -141,12 +171,15 @@ function cameraFrame(video, detector, time) {
   lastFrame = performance.now()
   drawVideo(frame, video)
   if (detector) box = detector.detect(frame.canvas, time)
+  // A discontinuous tracking jump can replace the entire sampled surface.
+  if (lastSample && box?.motion > 0.25) resetSignals()
   if (!box || selecting) {
     if (lastSample) resetSignals()
     hint(selecting ? '拖动画面框选监测区域' : `请将${$('target').value === 'face' ? '面部' : '手掌'}移入画面`)
   } else {
     const image = pixels(frame.canvas, box, settings.side)
     if (monitor.camera(time, image.data, image.width, box.motion)) {
+      videoTime = time
       lastSample = lastFrame
       hint()
       if (!data || lastFrame - analyzedAt >= 220) {
@@ -158,7 +191,7 @@ function cameraFrame(video, detector, time) {
       hint('请调整光线或监测区域')
     }
   }
-  drawImage(frame.canvas, box, groups, data, settings, drag)
+  paint()
 }
 
 async function camera() {
@@ -202,6 +235,7 @@ async function camera() {
         if (signal.aborted) return
         console.warn(error)
         $('target').value = 'custom'
+        box = null
         defaultGroups()
         notice('定位模型加载失败，可在画面上手动框选区域。')
       }
@@ -288,8 +322,10 @@ function animate(now) {
         monitor.advance(count)
         demoIndex += count
         analyze()
+      } else if (settings.layer === 'pulse') {
+        paint()
       }
-    } else if (now - lastFrame > 1000) {
+    } else if (now - lastFrame > 250) {
       if (lastSample) resetSignals()
       hint('等待摄像头画面')
     }
@@ -431,11 +467,7 @@ function controls() {
   }
   $('layer').onchange = () => {
     settings.layer = $('layer').value
-    const [name, min, max] = layers[settings.layer]
-    $('legend-name').textContent = name
-    $('min').textContent = min
-    $('max').textContent = max
-    $('scale').hidden = min == null
+    updateLegend(settings)
     render()
   }
   $('bands').onclick = e => {

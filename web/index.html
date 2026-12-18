@@ -47,6 +47,7 @@
           </select>
           <label class="layer row"><i data-lucide="layers"></i>
             <select id="layer" aria-label="热力图图层">
+              <option value="pulse">脉搏动态</option>
               <option value="amplitude">绿光调制</option>
               <option value="lag">相位偏移</option>
               <option value="snr">信噪比</option>
@@ -63,8 +64,8 @@
           <button id="expand" class="icon" aria-label="放大画面" title="放大或还原画面"><i data-lucide="maximize"></i></button>
         </div>
         <div class="legend row">
-          <span id="legend-name">AC/DC (‰)</span>
-          <span id="min">0</span><div id="scale"></div><span id="max">25</span>
+          <span id="legend-name"></span>
+          <span id="min"></span><div id="scale"></div><span id="max"></span>
           <span class="row" id="sampling"></span>
         </div>
       </section>
@@ -74,11 +75,11 @@
           <div><strong id="bpm">—</strong> BPM</div>
         </section>
         <section class="panel metric">
-          <h2 class="row"><i data-lucide="wind"></i>呼吸率</h2>
+          <h2 class="row"><i data-lucide="wind"></i>呼吸估计</h2>
           <div><strong id="rpm">—</strong> RPM</div>
         </section>
         <section class="panel metric">
-          <h2 class="row"><i data-lucide="signal"></i>信噪比</h2>
+          <h2 class="row"><i data-lucide="signal"></i>心搏信噪比</h2>
           <div><strong id="snr">—</strong> dB</div>
         </section>
       </div>
@@ -142,12 +143,15 @@
   </dialog>
   <dialog id="guide">
     <form method="dialog">
-      <h2>使用说明</h2>
-      <p>数字体模在合成肖像的皮肤区域模拟每分钟 72 次心搏、15 次呼吸和 0.10 Hz 低频变化。表格和曲线由这些模拟信号计算得出。</p>
+      <h2 tabindex="-1" autofocus>使用说明</h2>
+      <p>数字体模模拟每分钟 72 次心搏、15 次呼吸和 0.10 Hz 慢波。左颊的脉动幅度每 20 秒变化一轮，可与右颊对照。</p>
       <p>使用摄像头时，请在均匀光线下保持稳定。可选择人脸、手掌，或在画面上拖出矩形区域。图像仅在浏览器本地处理。</p>
+      <p>「脉搏动态」逐格显示心搏主频附近的波动。蓝色表示低于基线，红色表示高于基线，各格共用相对色标。色块与曲线同步，约滞后画面 1 秒。</p>
+      <p>「绿光调制」显示最近 8–10 秒的脉动幅度，色标在首次获得有效信号时确定。两图只为通过质量检查的网格着色。</p>
       <p>点击一个网格或拖选多个网格可添加通道，最多 4 个。点表格中的 × 移除通道。CSV 包含当前窗口的各通道读数和波形。</p>
-      <p>心率至少需要 8 秒，呼吸与探索性低频趋势至少需要 20 秒。横轴以最新样本为零点。相位偏移相对于该分区以外的参考信号，正数表示滞后。缺少参考或信号较弱时显示 —。</p>
-      <p>共同光照变化也可能产生相干信号。绿光调制反映相对光学变化，本项目用于课程演示。</p>
+      <p>心率至少需要 8 秒。呼吸估计从最近 20–25 秒的肤色变化中寻找每分钟 9–27 次的节律。光照和动作也能产生类似变化，节律切换时会有延迟。信号不明确时显示 —，这也可能发生在正常呼吸时。</p>
+      <p>探索性低频趋势至少需要 20 秒。相位偏移相对于该分区以外的参考信号，正数表示滞后。</p>
+      <p>本项目用于课程演示。颜色表示相对光学变化，无法据此确定实际血流量。共同光照变化也可能产生相干信号。</p>
       <div class="actions row"><button class="primary">知道了</button></div>
     </form>
   </dialog>

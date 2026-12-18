@@ -39,8 +39,60 @@ fn demo_runs_through_both_extractors() {
 }
 
 #[test]
+fn pulse_map_tracks_local_samples_on_one_scale() {
+    let mut m = Monitor::new(2, false);
+    let push = |m: &mut Monitor, i: usize| {
+        let time = i as f64 / FS as f64;
+        let pulse = (TAU * 1.2 * time).sin();
+        let cells = [1.0, 0.5, 1.0, 0.0]
+            .map(|gain| Cell {
+                rgb: [208.0, 166.0 - gain * pulse, 142.0],
+                coverage: 1.0,
+            })
+            .to_vec();
+        m.history.push(Frame {
+            time,
+            motion: 0.0,
+            cells,
+        });
+    };
+    for i in 0..=10 * FS {
+        push(&mut m, i);
+    }
+    let s = m.analyze(&[]);
+    let wave = &s.cells[0].pulse;
+    assert_eq!(wave.len(), FS + 1);
+    assert!(wave[0] < -0.6 && wave[12] > 0.6);
+    assert!((s.cells[1].pulse[0] / wave[0] - 0.5).abs() < 0.01);
+    assert!(s.cells[3].pulse.is_empty());
+
+    for i in 1..=7 {
+        push(&mut m, 10 * FS + i);
+    }
+    let next = m.analyze(&[]);
+    assert!((next.cells[0].pulse[0] - wave[7]).abs() < 0.1);
+}
+
+#[test]
+fn demo_modulates_the_left_cheek_without_changing_the_rate() {
+    let mut m = Monitor::new(8, false);
+    m.demo(&[208, 166, 142, 255].repeat(64), 8);
+    m.advance(5 * FS);
+    let high = m.analyze(&[]);
+    m.advance(10 * FS);
+    let low = m.analyze(&[]);
+    for s in [&high, &low] {
+        assert!((s.bpm.unwrap() - 72.0).abs() < 0.5);
+        assert!((s.rpm.unwrap() - 15.0).abs() < 0.5);
+    }
+    let change = |i: usize| high.cells[i].amplitude.unwrap() / low.cells[i].amplitude.unwrap();
+    assert!(change(33) > 1.3);
+    assert!((change(38) - 1.0).abs() < 0.05);
+}
+
+#[test]
 fn known_frequencies_and_phase() {
-    for fps in [12, 20, 30] {
+    for fps in [12, 20, 30, 60] {
         let mut m = camera(25, fps, 81.0, 18.0);
         for chrom in [false, true] {
             m.chrom = chrom;
@@ -60,7 +112,49 @@ fn warmup_and_no_respiratory_modulation() {
     assert!(s.bpm.is_some() && s.rpm.is_none());
     assert!(s.channels[0].resp.is_empty());
     assert!(camera(20, 30, 72.0, 15.0).analyze(&[]).rpm.is_some());
-    assert!(camera(25, 30, 72.0, 0.0).analyze(&[]).rpm.is_none());
+    let s = camera(25, 30, 72.0, 0.0).analyze(&[vec![0]]);
+    assert!(s.rpm.is_none() && s.channels[0].resp.is_empty());
+    assert!(!s.channels[0].slow.is_empty());
+}
+
+#[test]
+fn respiration_rejects_colour_interference_competing_peaks_and_faded_rhythm() {
+    for case in ["green", "two_peaks", "ended"] {
+        let mut m = Monitor::new(2, false);
+        for i in 0..=750 {
+            let time = i as f64 / 30.0;
+            let pulse = 1.6 * (TAU * 1.2 * time).sin();
+            let (base, light) = match case {
+                "green" => (0.0, 0.55 * (TAU * 0.30 * time).sin()),
+                "two_peaks" => (
+                    0.5 * ((TAU * 0.20 * time).sin() + (TAU * 0.35 * time).sin()),
+                    0.0,
+                ),
+                _ => (
+                    if time < 15.0 {
+                        0.6 * (TAU * 0.25 * time).sin()
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                ),
+            };
+            let v = pulse + base;
+            let cell = Cell {
+                rgb: [208.0 - 0.18 * v, 166.0 - 1.05 * v + light, 142.0 - 0.42 * v],
+                coverage: 1.0,
+            };
+            m.history.push(Frame {
+                time,
+                motion: 0.0,
+                cells: vec![cell; 4],
+            });
+        }
+        let s = m.analyze(&[vec![0]]);
+        assert!((s.bpm.unwrap() - 72.0).abs() < 0.5);
+        assert!(s.rpm.is_none(), "{case} gave {:?} RPM", s.rpm);
+        assert!(s.channels[0].resp.is_empty());
+    }
 }
 
 #[test]
@@ -96,6 +190,7 @@ fn strict_leave_out_and_missing_values() {
     m.demo(&[208, 166, 142, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2);
     let s = m.analyze(&[vec![0]]);
     assert!(s.bpm.is_none() && s.cells[0].plv.is_none());
+    assert!(s.cells.iter().all(|cell| cell.pulse.is_empty()));
     assert!(s.channels[0].metrics.lag.is_none());
 }
 
@@ -116,21 +211,88 @@ fn no_signal_or_independent_noise() {
         }
         m.camera(i as f64 / 30.0, &pixels, 8, 0.0);
     }
-    assert!(m.analyze(&[]).bpm.is_none());
+    let s = m.analyze(&[]);
+    assert!(s.bpm.is_none());
+    assert!(s.cells.iter().all(|cell| cell.pulse.is_empty()));
 }
 
 #[test]
 fn harmonic_and_search_edges() {
-    for bpm in [45.0, 58.0, 150.0] {
+    for bpm in [45.0, 58.0, 72.0, 150.0] {
         let wave: Vec<_> = (0..300)
             .map(|i| {
                 let t = TAU * i as f64 / 30.0 * bpm / 60.0;
-                t.sin() + 1.35 * (2.0 * t).sin()
+                t.sin() + 2.0 * (2.0 * t).sin()
             })
             .collect();
         let psd = Filters::new().spectrum(&wave);
         assert!((psd.peak(HEART, true).unwrap() * 60.0 - bpm).abs() < 0.5);
     }
+}
+
+#[test]
+fn lighting_slow_waves_and_competing_peaks_do_not_set_the_heart_rate() {
+    for case in ["grey", "exposure", "slow", "flicker", "two_peaks"] {
+        let mut m = Monitor::new(2, false);
+        let fps = if case == "flicker" { 60 } else { 30 };
+        for i in 0..=10 * fps {
+            let t = i as f64 / fps as f64;
+            let wave = |hz: f64| (TAU * hz * t).sin();
+            let rgb = match case {
+                "grey" => [140.0 + 2.0 * wave(1.2); 3],
+                "exposure" => [208.0, 166.0, 142.0].map(|v| (v * (1.0 + 0.01 * wave(1.2))).round()),
+                "slow" => [208.0, 166.0 - 4.0 * wave(0.3), 142.0],
+                "flicker" => [208.0, 166.0 - 2.0 * wave(28.8), 142.0],
+                _ => [208.0, 166.0 - wave(1.0) - wave(1.52), 142.0],
+            };
+            m.history.push(Frame {
+                time: t,
+                motion: 0.0,
+                cells: vec![Cell { rgb, coverage: 1.0 }; 4],
+            });
+        }
+        for chrom in [false, true] {
+            m.chrom = chrom;
+            let s = m.analyze(&[vec![0]]);
+            assert!(s.bpm.is_none(), "{case} chrom={chrom} gave {:?} BPM", s.bpm);
+            assert!(s.channels[0].metrics.bpm.is_none());
+            assert!(s.cells.iter().all(|cell| cell.pulse.is_empty()));
+        }
+    }
+}
+
+#[test]
+fn frozen_and_sparse_cells_cannot_borrow_a_neighbours_pulse() {
+    let mut m = Monitor::new(2, false);
+    for i in 0..=300 {
+        let t = i as f64 / 30.0;
+        let mut cells = vec![
+            Cell {
+                rgb: [208.0, 166.0 - 1.6 * (TAU * 1.2 * t).sin(), 142.0],
+                coverage: 1.0,
+            };
+            4
+        ];
+        if i >= 180 {
+            cells[0].rgb[1] = 166.0;
+        }
+        if i % 6 != 0 {
+            cells[1] = Cell::default();
+        }
+        m.history.push(Frame {
+            time: t,
+            motion: 0.0,
+            cells,
+        });
+    }
+    let s = m.analyze(&[vec![0], vec![1], vec![2]]);
+    assert!((s.bpm.unwrap() - 72.0).abs() < 0.5);
+    for i in 0..2 {
+        assert!(s.cells[i].pulse.is_empty());
+        assert!(s.channels[i].metrics.bpm.is_none());
+        assert!(s.channels[i].metrics.plv.is_none());
+    }
+    assert!(s.channels[2].metrics.bpm.is_some());
 }
 
 #[test]
@@ -141,6 +303,7 @@ fn camera_timing_gates_and_reset() {
     assert!(!m.camera(12.0, &pixels, 2, 0.0));
     assert!(!m.camera(11.0, &pixels, 2, 0.0));
     assert!(m.camera(12.4, &pixels, 2, 0.0));
+    assert_eq!(m.history.span(), 0.0);
     let s = m.analyze(&[]);
     assert!(s.bpm.is_none());
     assert_eq!(s.seconds, 0.0);
@@ -148,6 +311,23 @@ fn camera_timing_gates_and_reset() {
     assert_eq!(m.history.span(), 0.0);
     m.clear();
     assert!(m.history.latest().is_none());
+}
+
+#[test]
+fn new_window_recovers_after_eight_seconds_with_timestamp_jitter() {
+    let mut m = camera(10, 30, 72.0, 0.0);
+    assert!(m.analyze(&[]).bpm.is_some());
+    for i in 0..=96 {
+        let time = 10.4 + i as f64 / 12.0 + (i % 5) as f64 * 0.001;
+        let green = (166.0 - 2.0 * (TAU * 1.5 * time).sin()).round() as u8;
+        assert!(m.camera(time, &[208, green, 142, 255].repeat(4), 2, 0.0));
+        if i == 0 {
+            assert!(m.analyze(&[]).bpm.is_none());
+        }
+    }
+    let s = m.analyze(&[vec![0]]);
+    assert!((s.bpm.unwrap() - 90.0).abs() < 0.5);
+    assert!(s.channels[0].metrics.bpm.is_some());
 }
 
 #[test]

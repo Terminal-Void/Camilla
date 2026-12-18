@@ -232,4 +232,5 @@ dialog input { accent-color: var(--accent); }
   .controls button { padding-inline: 7px; }
   #pause span, #sources svg { display: none; }
   .metric { padding-inline: 6px; }
+  .metric h2 { font-size: 11px; }
 }

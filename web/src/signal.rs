@@ -8,6 +8,9 @@ pub const RESP: (f64, f64) = (0.15, 0.45);
 pub const SLOW: (f64, f64) = (0.05, 0.15);
 const NFFT: usize = 2048;
 const DF: f64 = FS as f64 / NFFT as f64;
+const PEAK_TO_PEAK_PERMILLE: f64 = 2.0 * std::f64::consts::SQRT_2 * 1000.0;
+const MIN_AMPLITUDE: f64 = 0.25;
+pub const AMPLITUDE: std::ops::RangeInclusive<f64> = MIN_AMPLITUDE..=80.0;
 
 fn mean(x: &[f64]) -> f64 {
     x.iter().sum::<f64>() / x.len() as f64
@@ -39,7 +42,8 @@ fn project(rgb: &[Rgb], chrom: bool, out: &mut [f64], axes: &mut [[f64; 2]]) {
         xx += axis[0].powi(2);
         yy += axis[1].powi(2);
     }
-    let alpha = xx.sqrt() / (yy.sqrt() + 1e-7 * (rgb.len() as f64).sqrt());
+    // A floor keeps identical axes cancelling exactly under uniform illumination.
+    let alpha = xx.sqrt() / yy.sqrt().max(1e-7 * (rgb.len() as f64).sqrt());
     for (v, [x, y]) in out.iter_mut().zip(axes.iter()) {
         *v += (x - alpha * y) * 1000.0;
     }
@@ -60,6 +64,12 @@ pub fn extract(rgb: &[Rgb], chrom: bool) -> Vec<f64> {
         *v /= WIN.min(windows).min(i + 1).min(rgb.len() - i) as f64;
     }
     out
+}
+
+fn slow_projection(rgb: &[Rgb]) -> Vec<f64> {
+    let mut slow = vec![0.0; rgb.len()];
+    project(rgb, false, &mut slow, &mut vec![[0.0; 2]; rgb.len()]);
+    slow
 }
 
 fn detrend(x: &[f64]) -> Vec<f64> {
@@ -121,9 +131,28 @@ impl Filters {
         self.analytic(x, band).into_iter().map(|v| v.re).collect()
     }
 
-    pub fn amplitude(&mut self, rgb: &[Rgb]) -> f64 {
+    pub fn amplitude(&mut self, rgb: &[Rgb]) -> Option<f64> {
         let green: Vec<_> = rgb.iter().map(|p| p[1]).collect();
-        2.0 * 2.0_f64.sqrt() * 1000.0 * stddev(&self.wave(&green, DISPLAY)) / mean(&green).max(1.0)
+        let scale = PEAK_TO_PEAK_PERMILLE / mean(&green).max(1.0);
+        // Reject frozen regions even if earlier frames contained a pulse.
+        let recent = &green[green.len() - 2 * FS..];
+        (stddev(recent) * scale >= MIN_AMPLITUDE)
+            .then(|| scale * stddev(&self.wave(&green, DISPLAY)))
+    }
+
+    pub fn colour_supports_pulse(&mut self, rgb: &[Rgb], f0: f64, amplitude: f64) -> bool {
+        // Check the fundamental before projection. Quantized exposure changes
+        // can leave a highly periodic residual even when all RGB gains match.
+        let bin = (f0 / DF).round() as usize;
+        let [r, g, b] = [0, 1, 2].map(|k| {
+            let samples: Vec<_> = rgb.iter().map(|p| p[k]).collect();
+            self.transform(&samples, NFFT, true)[bin] / mean(&samples).max(1.0)
+        });
+        let power = r.norm_sqr() + g.norm_sqr() + b.norm_sqr();
+        let common = (r + g + b).norm_sqr() / 3.0;
+        let hann_sum = (rgb.len() - 1) as f64 / 2.0;
+        let green_amplitude = 4000.0 * g.norm() / hann_sum;
+        green_amplitude >= MIN_AMPLITUDE.max(0.1 * amplitude) && power - common >= 0.04 * power
     }
 
     pub fn spectrum(&mut self, x: &[f64]) -> Spectrum {
@@ -131,25 +160,60 @@ impl Filters {
         Spectrum(bins[..=NFFT / 2].iter().map(|v| v.norm_sqr()).collect())
     }
 
-    pub fn slow_bands(&mut self, rgb: &[Rgb]) -> (Vec<f64>, Vec<f64>, Option<f64>) {
-        let mut slow = vec![0.0; rgb.len()];
-        project(rgb, false, &mut slow, &mut vec![[0.0; 2]; rgb.len()]);
-        let resp = self.wave(&slow, RESP);
-        let trend = self.wave(&slow, SLOW);
-        let psd = self.spectrum(&slow);
-        // Test energy before filtering. The ends of a strong pulse can ring
-        // in the respiratory filter even when no slow modulation is present.
-        let rpm = psd
-            .peak(RESP, false)
-            .filter(|_| psd.band_rms(RESP, rgb.len()) >= 1.0)
-            .map(|f| 60.0 * f);
-        (resp, trend, rpm)
+    pub fn respiration_hz(&mut self, rgb: &[Rgb], heart_hz: f64) -> Option<f64> {
+        let slow = slow_projection(rgb);
+        let frequency = self.spectrum(&slow).resp_peak(slow.len())?;
+        // An old rhythm can dominate the Hann window after breathing changes.
+        let recent = &slow[slow.len() - 15 * FS..];
+        let current = self.spectrum(recent).resp_peak(recent.len())?;
+        if (current - frequency).abs() > FS as f64 / slow.len() as f64 {
+            return None;
+        }
+
+        // Compare relative RGB changes at each frequency, allowing a phase
+        // offset between rhythms. Reject colour changes unlike the pulse.
+        let mut cross = Complex64::default();
+        let (mut pulse_power, mut resp_power) = (0.0, 0.0);
+        for k in 0..3 {
+            let samples: Vec<_> = rgb.iter().map(|p| p[k]).collect();
+            let dc = mean(&samples).max(1.0);
+            let bins = self.transform(&samples, NFFT, true);
+            let pulse = bins[(heart_hz / DF).round() as usize] / dc;
+            let resp = bins[(frequency / DF).round() as usize] / dc;
+            cross += pulse * resp.conj();
+            pulse_power += pulse.norm_sqr();
+            resp_power += resp.norm_sqr();
+        }
+        (cross.norm_sqr() > 0.90 * pulse_power * resp_power).then_some(frequency)
+    }
+
+    pub fn slow_bands(&mut self, rgb: &[Rgb], respiration_hz: Option<f64>) -> (Vec<f64>, Vec<f64>) {
+        let slow = slow_projection(rgb);
+        let mut resp = Vec::new();
+        if let Some(global) = respiration_hz
+            && let Some(local) = self.spectrum(&slow).resp_peak(slow.len())
+            && (local - global).abs() <= FS as f64 / slow.len() as f64
+        {
+            resp = self.wave(&slow, RESP);
+        }
+        (resp, self.wave(&slow, SLOW))
     }
 }
 
 pub struct Spectrum(Vec<f64>);
 
 impl Spectrum {
+    fn resp_peak(&self, samples: usize) -> Option<f64> {
+        let f = self.peak(RESP, false)?;
+        let width = FS as f64 / samples as f64;
+        let band = ((f - width).max(RESP.0), (f + width).min(RESP.1));
+        let peak = self.band_rms(band, samples);
+        let total = self.band_rms(RESP, samples);
+        // Require the peak itself to clear the amplitude floor and contain
+        // most of the respiratory-band power. These thresholds are heuristic.
+        (peak >= 1.0 && peak * peak >= 0.60 * total * total).then_some(f)
+    }
+
     fn band_rms(&self, (lo, hi): (f64, f64), samples: usize) -> f64 {
         // Parseval's identity for a one-sided spectrum with a symmetric Hann window.
         let window_energy = 3.0 * (samples - 1) as f64 / 8.0;
@@ -163,7 +227,12 @@ impl Spectrum {
         let mut best = None;
         let mut max_score = 0.0;
         let range = (lo / DF).round() as usize..=(hi / DF).round() as usize;
-        let strongest = range.clone().map(|i| p[i]).fold(0.0, f64::max);
+        // Compare against the wider spectrum so a sidelobe of a strong
+        // out-of-band rhythm cannot win just by being inside the search band.
+        let strongest = p[(RESP.0 / DF).round() as usize..=(5.20 / DF).round() as usize]
+            .iter()
+            .copied()
+            .fold(0.0, f64::max);
         for i in range {
             if p[i] < 1e-10 || p[i] < p[i - 1] || p[i] < p[i + 1] {
                 continue;
@@ -172,15 +241,10 @@ impl Spectrum {
             if harmonic {
                 // Require energy at the fundamental itself. A lone 3 Hz
                 // component must not generate a fictional 90 BPM reading.
-                if p[i] < 0.1 * strongest || p[i] < 0.1 * p[2 * i] {
+                if p[i] < 0.1 * strongest {
                     continue;
                 }
-                let half = if i as f64 * DF / 2.0 >= 0.70 {
-                    (p[i / 2] + p[i.div_ceil(2)]) / 2.0
-                } else {
-                    0.0
-                };
-                score += 0.5 * (p[2 * i] - half);
+                score += p[2 * i];
             }
             if score > max_score {
                 max_score = score;
@@ -188,6 +252,17 @@ impl Spectrum {
             }
         }
         let i = best?;
+        if harmonic {
+            let mut candidates = (HEART.0 / DF).round() as usize..=(HEART.1 / DF).round() as usize;
+            let competing = candidates.any(|j| {
+                j.abs_diff(i) as f64 * DF > 0.15
+                    && j.abs_diff(2 * i) as f64 * DF > 0.16
+                    && p[j] > 0.8 * max_score
+            });
+            if competing {
+                return None;
+            }
+        }
         let [a, b, c] = [p[i - 1], p[i], p[i + 1]].map(|v| v.max(1e-12).ln());
         let offset = 0.5 * (a - c) / (a - 2.0 * b + c).min(-1e-12);
         Some(((i as f64 + offset.clamp(-0.5, 0.5)) * DF).clamp(lo, hi))
