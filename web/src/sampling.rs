@@ -132,22 +132,6 @@ impl History {
         ((fps * 10.0).round() / 10.0, motion / count as f64)
     }
 
-    fn pooled_sample(&self, i: usize, indices: &[usize]) -> Option<Rgb> {
-        let rgb = self.0[i].pool(indices)?;
-        // At high capture rates, smooth before downsampling. The symmetric
-        // kernel attenuates near-30 Hz flicker in a 60 fps source without lag.
-        if i > 0
-            && self.0[i + 1].time - self.0[i - 1].time < 1.5 / FS as f64
-            && let Some(prev) = self.0[i - 1].pool(indices)
-            && let Some(next) = self.0[i + 1].pool(indices)
-        {
-            return Some(std::array::from_fn(|k| {
-                (prev[k] + 2.0 * rgb[k] + next[k]) / 4.0
-            }));
-        }
-        Some(rgb)
-    }
-
     // Pool only visible cells in each source frame. Bridge brief mask dropouts, never
     // substitute background RGB or extrapolate an old trace into a missing region.
     pub fn trace(&self, indices: &[usize], seconds: usize) -> Vec<Rgb> {
@@ -158,22 +142,29 @@ impl History {
             return vec![];
         };
         let n = ((self.span() * FS as f64 + 1e-7).floor() as usize + 1).min(seconds * FS);
+        // 360 Hz is a common multiple of 60, 90 and 120 fps. A fixed
+        // interpolation grid also keeps the filter stable at fractional rates.
+        let span = last.time - self.0[0].time;
+        let fps = (self.0.len() - 1) as f64 / span.max(1e-8);
+        let step = if fps > FS as f64 + 0.5 { 12 } else { 1 };
+        let rate = (step * FS) as f64;
+        let n = n.saturating_sub(1) * step + 1;
         let mut trace = Vec::with_capacity(n);
         let mut right = (last.time, rgb);
         let mut intervals = 0;
-        for (i, frame) in self.0.iter().enumerate().rev().skip(1) {
-            let Some(left) = self.pooled_sample(i, indices) else {
+        for frame in self.0.iter().rev().skip(1) {
+            let Some(left) = frame.pool(indices) else {
                 continue;
             };
             let gap = right.0 - frame.time;
             if gap > MAX_GAP + 1e-8 {
                 break;
             }
-            if trace.len() < CARDIAC * FS {
+            if trace.len() < CARDIAC * FS * step {
                 intervals += 1;
             }
             while trace.len() < n {
-                let t = last.time - trace.len() as f64 / FS as f64;
+                let t = last.time - trace.len() as f64 / rate;
                 if t < frame.time - 1e-8 {
                     break;
                 }
@@ -188,14 +179,37 @@ impl History {
             right = (frame.time, left);
         }
         // Interpolated samples do not count towards the local frame rate.
-        let samples = trace.len().min(CARDIAC * FS);
+        let samples = trace.len().div_ceil(step).min(CARDIAC * FS);
         if indices.len() < last.cells.len() && intervals * FS < samples.saturating_sub(1) * MIN_FPS
         {
             return vec![];
         }
+        if step > 1 {
+            trace = downsample(&trace, step);
+        }
         trace.reverse();
         trace
     }
+}
+
+// A triangular low-pass filter puts zeros at multiples of 30 Hz. Align
+// output samples to the latest frame and keep equal weights on both sides.
+fn downsample(trace: &[Rgb], step: usize) -> Vec<Rgb> {
+    let mut out = Vec::with_capacity(trace.len().div_ceil(step));
+    for i in (0..trace.len()).step_by(step) {
+        let mut sum = trace[i];
+        let mut weight = 1.0;
+        let radius = (step - 1).min(i).min(trace.len() - 1 - i);
+        for d in 1..=radius {
+            let w = 1.0 - d as f64 / step as f64;
+            for (k, v) in sum.iter_mut().enumerate() {
+                *v += w * (trace[i - d][k] + trace[i + d][k]);
+            }
+            weight += 2.0 * w;
+        }
+        out.push(sum.map(|v| v / weight));
+    }
+    out
 }
 
 // Modulate the masked portrait's measured RGB means. This is equivalent to

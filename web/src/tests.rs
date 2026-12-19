@@ -262,6 +262,126 @@ fn lighting_slow_waves_and_competing_peaks_do_not_set_the_heart_rate() {
 }
 
 #[test]
+fn patch_median_resists_a_louder_nearby_peak() {
+    let mut m = Monitor::new(2, false);
+    for i in 0..=10 * FS {
+        let time = i as f64 / FS as f64;
+        let cells = [(1.3, 2.5), (1.2, 1.0), (1.2, 1.0), (1.2, 1.0)]
+            .map(|(hz, gain)| Cell {
+                rgb: [208.0, 166.0 - gain * (TAU * hz * time).sin(), 142.0],
+                coverage: 1.0,
+            })
+            .to_vec();
+        m.history.push(Frame {
+            time,
+            motion: 0.0,
+            cells,
+        });
+    }
+    for chrom in [false, true] {
+        m.chrom = chrom;
+        m.previous = None;
+        let s = m.analyze(&[vec![0], vec![1]]);
+        assert!((s.bpm.unwrap() - 72.0).abs() < 0.5);
+        assert!(s.channels[0].metrics.bpm.is_none());
+        assert!((s.channels[1].metrics.bpm.unwrap() - 72.0).abs() < 0.5);
+    }
+}
+
+#[test]
+fn chrom_rejects_slow_colour_drift_before_mixing() {
+    let mut filters = Filters::new();
+    let snr = |filters: &mut Filters, drift: f64| {
+        let rgb: Vec<_> = (0..10 * FS)
+            .map(|i| {
+                let t = TAU * i as f64 / FS as f64;
+                let pulse = (1.2 * t).sin();
+                [
+                    208.0 - 0.18 * pulse,
+                    166.0 - 1.05 * pulse,
+                    142.0 - 0.42 * pulse + drift * (0.2 * t).sin(),
+                ]
+            })
+            .collect();
+        let wave = filters.extract(&rgb, true);
+        filters.spectrum(&wave).snr(1.2).unwrap()
+    };
+    let clean = snr(&mut filters, 0.0);
+    assert!(clean > 10.0);
+    assert!(snr(&mut filters, 6.0) > clean - 1.0);
+}
+
+#[test]
+fn strong_local_interference_cannot_overrule_the_other_patches() {
+    for chrom in [false, true] {
+        for affected in [2, 4] {
+            let mut m = Monitor::new(4, chrom);
+            for i in 0..=10 * FS {
+                let time = i as f64 / FS as f64;
+                let cells = (0..16)
+                    .map(|k| {
+                        let pulse = 0.8 * (TAU * 1.2 * time).sin();
+                        let interference = if k < affected {
+                            5.0 * (TAU * 1.8 * time).sin()
+                        } else {
+                            0.0
+                        };
+                        Cell {
+                            rgb: [208.0, 166.0 - pulse - interference, 142.0],
+                            coverage: 1.0,
+                        }
+                    })
+                    .collect();
+                m.history.push(Frame {
+                    time,
+                    motion: 0.0,
+                    cells,
+                });
+            }
+            let s = m.analyze(&[vec![0], vec![15]]);
+            if affected == 4 {
+                assert_eq!(s.status, "分区心搏节律不一致");
+                assert!(s.bpm.is_none() && s.cells.iter().all(|c| c.pulse.is_empty()));
+            } else {
+                assert!((s.bpm.unwrap() - 72.0).abs() < 0.5);
+                assert!(s.cells[0].pulse.is_empty());
+                assert!(s.channels[0].metrics.bpm.is_none());
+                assert!(s.channels[1].metrics.bpm.is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn downsampling_rejects_flicker_without_losing_a_real_pulse() {
+    for fps in [45, 50, 60, 75, 90, 120] {
+        for pulse in [0.0, 1.0] {
+            let mut m = Monitor::new(2, false);
+            for i in 0..=10 * fps {
+                let time = i as f64 / fps as f64;
+                let green =
+                    166.0 - pulse * (TAU * 1.5 * time).sin() - 2.0 * (TAU * 28.8 * time).sin();
+                let cell = Cell {
+                    rgb: [208.0, green, 142.0],
+                    coverage: 1.0,
+                };
+                m.history.push(Frame {
+                    time,
+                    motion: 0.0,
+                    cells: vec![cell; 4],
+                });
+            }
+            let s = m.analyze(&[]);
+            if pulse == 0.0 {
+                assert!(s.bpm.is_none(), "{fps} fps gave {:?}", s.bpm);
+            } else {
+                assert!((s.bpm.unwrap() - 90.0).abs() < 0.5);
+            }
+        }
+    }
+}
+
+#[test]
 fn frozen_and_sparse_cells_cannot_borrow_a_neighbours_pulse() {
     let mut m = Monitor::new(2, false);
     for i in 0..=300 {

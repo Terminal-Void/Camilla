@@ -10,6 +10,7 @@ const NFFT: usize = 2048;
 const DF: f64 = FS as f64 / NFFT as f64;
 const PEAK_TO_PEAK_PERMILLE: f64 = 2.0 * std::f64::consts::SQRT_2 * 1000.0;
 const MIN_AMPLITUDE: f64 = 0.25;
+const WIN: usize = FS * 16 / 10;
 pub const AMPLITUDE: std::ops::RangeInclusive<f64> = MIN_AMPLITUDE..=80.0;
 
 fn mean(x: &[f64]) -> f64 {
@@ -49,11 +50,7 @@ fn project(rgb: &[Rgb], chrom: bool, out: &mut [f64], axes: &mut [[f64; 2]]) {
     }
 }
 
-pub fn extract(rgb: &[Rgb], chrom: bool) -> Vec<f64> {
-    const WIN: usize = FS * 16 / 10;
-    if rgb.len() < WIN {
-        return vec![];
-    }
+fn project_windows(rgb: &[Rgb], chrom: bool) -> Vec<f64> {
     let mut out = vec![0.0; rgb.len()];
     let mut axes = [[0.0; 2]; WIN];
     for (start, window) in rgb.windows(WIN).enumerate() {
@@ -93,6 +90,26 @@ pub struct Filters(FftPlanner<f64>);
 impl Filters {
     pub fn new() -> Self {
         Self(FftPlanner::new())
+    }
+
+    pub fn extract(&mut self, rgb: &[Rgb], chrom: bool) -> Vec<f64> {
+        if rgb.len() < WIN {
+            return vec![];
+        }
+        if !chrom {
+            return project_windows(rgb, false);
+        }
+        // Band-limit before computing CHROM's adaptive axis ratio. Filter
+        // each colour once over the whole trace to avoid short-window edges.
+        let mut filtered = rgb.to_vec();
+        for k in 0..3 {
+            let channel: Vec<_> = rgb.iter().map(|pixel| pixel[k]).collect();
+            let dc = mean(&channel);
+            for (pixel, ac) in filtered.iter_mut().zip(self.wave(&channel, (0.70, 5.20))) {
+                pixel[k] = dc + ac;
+            }
+        }
+        project_windows(&filtered, true)
     }
 
     fn transform(&mut self, x: &[f64], n: usize, hann: bool) -> Vec<Complex64> {

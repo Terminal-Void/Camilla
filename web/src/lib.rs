@@ -6,7 +6,7 @@ mod tests;
 use rustfft::num_complex::Complex64;
 use sampling::{Cell, FS, Frame, HISTORY, History, Rgb};
 use serde::Serialize;
-use signal::{AMPLITUDE, DISPLAY, Filters, HEART, extract, phase};
+use signal::{AMPLITUDE, DISPLAY, Filters, HEART, phase};
 use wasm_bindgen::prelude::*;
 
 const CARDIAC: usize = 10;
@@ -55,29 +55,65 @@ struct Snapshot {
 
 struct Region {
     metrics: Metrics,
+    local_hz: Option<f64>,
     analytic: Vec<Complex64>,
     rms: f64,
     weight: f64,
 }
 
+// An independent majority must support the pooled candidate within one
+// frequency resolution element. Only then refine it with the patch median.
+fn spatial_peak(regions: &[Option<Region>], f0: f64, tolerance: f64) -> Option<f64> {
+    let mut peaks: Vec<_> = regions
+        .iter()
+        .flatten()
+        .filter_map(|r| r.local_hz)
+        .collect();
+    if peaks.len() < 2 {
+        // A weak pulse may only be detectable after spatial averaging.
+        return Some(f0);
+    }
+    let matching = peaks
+        .iter()
+        .filter(|&&hz| (hz - f0).abs() <= tolerance)
+        .count();
+    if matching * 2 <= peaks.len() {
+        return None;
+    }
+    peaks.sort_unstable_by(f64::total_cmp);
+    Some((peaks[(peaks.len() - 1) / 2] + peaks[peaks.len() / 2]) / 2.0)
+}
+
 impl Region {
-    fn measure(filters: &mut Filters, rgb: &[Rgb], raw: &[f64], f0: f64, coverage: f64) -> Self {
+    fn measure(filters: &mut Filters, rgb: &[Rgb], chrom: bool, f0: f64, coverage: f64) -> Self {
         let amplitude = filters.amplitude(rgb);
-        let snr = amplitude.and_then(|_| filters.spectrum(raw).snr(f0));
-        let mut analytic = filters.analytic(raw, ((f0 - 0.35).max(0.55), f0 + 0.35));
+        let valid_amplitude = amplitude.filter(|v| AMPLITUDE.contains(v));
+        let raw = filters.extract(rgb, chrom);
+        let spectrum = filters.spectrum(&raw);
+        let snr = amplitude.and_then(|_| spectrum.snr(f0));
+        // Find each patch's peak independently, before filtering around the
+        // global candidate. Narrow-band phase agreement alone can be misleading.
+        let local_hz = valid_amplitude
+            .and_then(|_| spectrum.peak(HEART, true))
+            .filter(|&hz| spectrum.snr(hz) >= Some(0.0));
+        let mut analytic = filters.analytic(&raw, ((f0 - 0.35).max(0.55), f0 + 0.35));
         let rms = (analytic.iter().map(|z| z.norm_sqr()).sum::<f64>() / analytic.len() as f64)
             .sqrt()
             .max(1e-6);
         for z in &mut analytic {
             *z /= rms;
         }
-        let weight = snr.map_or(0.0, |v| coverage * (v + 5.0).clamp(0.15, 16.0));
+        let weight = valid_amplitude
+            .and(snr)
+            .filter(|_| local_hz.is_none_or(|hz| (hz - f0).abs() <= FS as f64 / raw.len() as f64))
+            .map_or(0.0, |v| coverage * (v + 5.0).clamp(0.15, 16.0));
         Self {
             metrics: Metrics {
                 snr,
                 amplitude,
                 ..Metrics::default()
             },
+            local_hz,
             analytic,
             rms,
             weight,
@@ -220,7 +256,8 @@ impl Monitor {
         } else if motion > 0.045 {
             "运动干扰较大"
         } else if let Some(amplitude) = filters.amplitude(rgb).filter(|v| AMPLITUDE.contains(v)) {
-            let spectrum = filters.spectrum(&extract(rgb, self.chrom));
+            let raw = filters.extract(rgb, self.chrom);
+            let spectrum = filters.spectrum(&raw);
             frequency = spectrum
                 .peak(HEART, true)
                 .filter(|&f| filters.colour_supports_pulse(rgb, f, amplitude));
@@ -242,9 +279,8 @@ impl Monitor {
             for &i in &all {
                 let cell_rgb = history.trace(&[i], CARDIAC);
                 let region = (cell_rgb.len() == rgb.len()).then(|| {
-                    let raw = extract(&cell_rgb, self.chrom);
                     let coverage = history.latest().unwrap().cells[i].coverage;
-                    Region::measure(filters, &cell_rgb, &raw, f0, coverage)
+                    Region::measure(filters, &cell_rgb, self.chrom, f0, coverage)
                 });
                 regions.push(region);
             }
@@ -268,14 +304,14 @@ impl Monitor {
                 .collect();
             let coherent = levels.len();
             if result.status.is_empty() {
-                if visible < 2 || coherent < 2 || (coherent as f64) < 0.18 * visible as f64 {
+                if coherent < 2 || (coherent as f64) < 0.18 * visible as f64 {
                     result.status = "空间一致性不足";
-                } else {
+                } else if let Some(hz) = spatial_peak(&regions, f0, FS as f64 / rgb.len() as f64) {
                     // A single noisy cell should not set the entire map's contrast.
                     levels.sort_unstable_by(f64::total_cmp);
                     pulse_scale = levels[(coherent - 1) * 9 / 10];
                     let now = history.latest().unwrap().time;
-                    let bpm = f0 * 60.0;
+                    let bpm = hz * 60.0;
                     // Time-based smoothing keeps redraws and exports from moving the rate.
                     let value = match self.previous {
                         Some((t, last)) => bpm + (last - bpm) * (t - now).exp(),
@@ -283,6 +319,8 @@ impl Monitor {
                     };
                     self.previous = Some((now, value));
                     result.bpm = Some(value);
+                } else {
+                    result.status = "分区心搏节律不一致";
                 }
             }
         }
@@ -299,7 +337,7 @@ impl Monitor {
         for indices in groups {
             let mut ch = Channel::default();
             let rgb_ch = history.trace(indices, HISTORY);
-            let raw_ch = extract(&rgb_ch, self.chrom);
+            let raw_ch = filters.extract(&rgb_ch, self.chrom);
             if !raw_ch.is_empty() {
                 ch.pulse = filters.wave(&raw_ch, DISPLAY);
             }
@@ -310,17 +348,14 @@ impl Monitor {
                 && rgb_ch.len() >= rgb.len()
             {
                 let recent = &rgb_ch[rgb_ch.len() - rgb.len()..];
-                let raw = extract(recent, self.chrom);
-                let mut region = Region::measure(filters, recent, &raw, f0, 1.0);
+                let mut region = Region::measure(filters, recent, self.chrom, f0, 1.0);
                 if result.bpm.is_some()
                     && region.weight > 0.0
                     && let Some(other) = reference.excluding(&regions, indices)
                 {
                     region.compare(&other, f0);
                     if region.metrics.coherent() {
-                        let band = ((0.88 * f0).max(HEART.0), (1.12 * f0).min(HEART.1));
-                        region.metrics.bpm =
-                            filters.spectrum(&raw).peak(band, true).map(|f| f * 60.0);
+                        region.metrics.bpm = region.local_hz.map(|hz| hz * 60.0);
                     }
                 }
                 ch.metrics = region.metrics;
