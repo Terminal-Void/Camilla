@@ -1,17 +1,6 @@
-# Python-generated files
+# Local caches left by the archived desktop version
+.venv/
 __pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# Test cache & exported sessions
 .pytest_cache/
 exports/
-
-# Downloaded pretrained weights (fetched on demand via ModelAssetManager)
 assets/models/
